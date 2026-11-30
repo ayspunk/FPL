@@ -210,6 +210,14 @@ body {
   text-transform: uppercase;
   white-space: nowrap;
 }
+.gw-status { background: var(--bg3); border: 1px solid var(--border); letter-spacing: .5px; cursor: help; }
+.gw-status-final       { color: var(--green);  border-color: var(--green3); }
+.gw-status-checking    { color: var(--gold);   border-color: var(--gold); }
+.gw-status-provisional { color: var(--orange); border-color: var(--orange); }
+.gw-status-live        { color: var(--red);    border-color: var(--red2); animation: gwLivePulse 1.6s ease-in-out infinite; }
+.gw-status-upcoming    { color: var(--text2);  }
+span.gw-status { display:inline-block; padding: 1px 6px; border-radius: 3px; font-size: 10px; font-weight: 700; }
+@keyframes gwLivePulse { 50% { opacity: .55; } }
 .badge-gw   { background: var(--bg3); color: var(--blue);  border: 1px solid var(--blue2); }
 .gw-select {
   padding: 3px 6px;

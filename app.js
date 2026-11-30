@@ -5006,7 +5006,7 @@ const Render = {
         </div>
         <div class="chart-card" id="card-highlights" style="max-height:${Math.max(440, (managers.length||10)*36+40)}px">
           <div class="chart-header"><div class="chart-title">🏆 Manager Highlights — GW ${Store.currentGW||'–'}</div>${UI.shareBar('card-highlights','Manager_Highlights')}</div>
-          <div class="hm-league-name">${ligaName}</div>
+          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
           <div id="manager-highlights" style="flex:1;overflow-y:auto">${this._managerHighlights()}</div>
         </div>
         <div class="chart-card" id="card-standings">
@@ -6455,6 +6455,46 @@ const Charts = {
 // 9. UI HELPERS
 // ═══════════════════════════════════════════════════════
 const UI = {
+  // ── Status finalitas poin GW ──
+  // Sumber: bootstrap.events[gw] (finished, data_checked) + fixtures[gw] (started,
+  // finished_provisional, finished). Urutan: Belum mulai → Live → Provisional (semua laga
+  // selesai, bonus belum dikonfirmasi) → Hampir final (bonus final, FPL masih cek data) → Final.
+  gwStatus(gw = Store.currentGW) {
+    const ev = Store.bootstrap?.events?.find(e => e.id === gw);
+    if (!ev) return null;
+    const fx = (Store.fixtures || []).filter(f => f.event === gw);
+    const total = fx.length;
+    const started = fx.filter(f => f.started).length;
+    const prov = fx.filter(f => f.finished_provisional || f.finished).length;
+    const conf = fx.filter(f => f.finished).length;
+    if (ev.data_checked)
+      return { key:'final', icon:'✅', label:'Final', gw, detail:`GW ${gw}: poin FINAL — FPL sudah selesai mengecek data. Angka tidak akan berubah lagi.` };
+    if (ev.finished || (total && conf === total))
+      return { key:'checking', icon:'🟡', label:'Hampir final', gw, detail:`GW ${gw}: bonus sudah dikonfirmasi, FPL masih mengecek data. Poin bisa bergeser sedikit (mis. koreksi VAR/assist).` };
+    if (total && prov === total)
+      return { key:'provisional', icon:'🟠', label:'Provisional', gw, detail:`GW ${gw}: semua laga selesai tapi bonus poin belum dikonfirmasi. Skor & ranking masih bisa berubah.` };
+    if (started > 0)
+      return { key:'live', icon:'🔴', label:'Live', gw, detail:`GW ${gw} sedang berjalan: ${prov}/${total} laga selesai. Angka belum final.` };
+    return { key:'upcoming', icon:'⚪', label:'Belum mulai', gw, detail:`GW ${gw} belum dimulai.` };
+  },
+
+  gwStatusChip(gw) {
+    const st = this.gwStatus(gw);
+    if (!st) return '';
+    return `<span class="gw-status gw-status-${st.key}" title="${st.detail}">${st.icon} ${st.label}</span>`;
+  },
+
+  renderGwStatus() {
+    const el = document.getElementById('gw-status');
+    if (!el) return;
+    const st = this.gwStatus();
+    if (!st) { el.style.display = 'none'; return; }
+    el.className = `badge gw-status gw-status-${st.key}`;
+    el.textContent = `${st.icon} ${st.label}`;
+    el.title = st.detail;
+    el.style.display = '';
+  },
+
   THEMES: ['dark','steel','light','midnight'],
   THEME_ICONS: {dark:'🌙',steel:'🌤',light:'☀️',midnight:'🌌'},
 
@@ -8212,6 +8252,7 @@ const App = {
     const gw   = gwEv?.id || 1;
     Store.currentGW = gw;
     document.getElementById('gw-badge').textContent = `GW ${gw}`;
+    UI.renderGwStatus();
 
     // ── Step 2: Live event (try GitHub first, then CORS proxy) ──
     let liveData = await Fetch.githubJSON('live.json');
