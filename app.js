@@ -5001,7 +5001,7 @@ const Render = {
               <button id="bump-gif-btn" class="btn-share" onclick="UI.generateBumpGIF()" title="Download GIF animasi highlight per manajer">🎬 GIF</button>
             </div>
           </div>
-          <div class="hm-league-name">${ligaName}</div>
+          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
           <div id="bump-chart-wrap" class="bump-svg-wrap">${hasMatrix?H.loader('Membangun chart…'):H.info('Data ranking per GW belum tersedia.')}</div>
         </div>
         <div class="chart-card" id="card-highlights" style="max-height:${Math.max(440, (managers.length||10)*36+40)}px">
@@ -5011,7 +5011,7 @@ const Render = {
         </div>
         <div class="chart-card" id="card-standings">
           <div class="chart-header"><div class="chart-title">🏅 Total Points Standings</div>${UI.shareBar('card-standings','Standings')}</div>
-          <div class="hm-league-name">${ligaName}</div>
+          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
           <div class="chart-canvas-wrap" style="min-height:${Math.max(280, (managers.length||10)*30)}px"><canvas id="chart-standings"></canvas></div>
         </div>
       </div>`;
