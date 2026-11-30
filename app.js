@@ -5040,12 +5040,27 @@ const Render = {
     const liveP = (elId) => liveMap[elId] ?? liveMap[String(elId)] ?? 0;
 
     if (hasHist) {
+      // GW untuk statistik "Week": GW terakhir yang sudah SELESAI dan datanya lengkap.
+      // GW yang sedang berjalan hanya punya poin parsial/snapshot (manajer yang
+      // barisnya belum ada terhitung 0), sehingga Best/Worst jadi menyesatkan.
+      const finishedGWs = new Set((bs?.events || []).filter(e => e.finished).map(e => Number(e.id)));
+      const histRows = (m) => {
+        const h = Store.managerHistory[m.entryId] || Store.managerHistory[String(m.entryId)];
+        return h?.current || (Array.isArray(h) ? h : []);
+      };
+      let hgw = gw;
+      for (let g = gw; g >= 1; g--) {
+        if (finishedGWs.size && !finishedGWs.has(g)) continue;
+        const have = managers.filter(m => histRows(m).some(e => Number(e.event) === g && Number(e.points) > 0)).length;
+        if (have >= Math.ceil(managers.length * 0.8)) { hgw = g; break; }
+      }
+      this._highlightGW = hgw;
       const gwData = [];
       managers.forEach(m => {
         const h = Store.managerHistory[m.entryId] || Store.managerHistory[String(m.entryId)];
         const events = h?.current || (Array.isArray(h) ? h : []);
-        const thisGW = events.find(e => Number(e.event) === gw);
-        const prevGW = events.find(e => Number(e.event) === gw - 1);
+        const thisGW = events.find(e => Number(e.event) === hgw);
+        const prevGW = events.find(e => Number(e.event) === hgw - 1);
         const chips = h?.chips || [];
         const chipGWs = new Set(chips.filter(c => {
           const n = (c.name||'').toLowerCase().replace(/[_ ]/g,'');
@@ -5074,8 +5089,8 @@ const Render = {
       gwData.forEach(d => {
         const h = Store.managerHistory[d.entryId] || Store.managerHistory[String(d.entryId)];
         const events = h?.current || (Array.isArray(h) ? h : []);
-        const thisEv = events.find(e => Number(e.event) === gw);
-        const prevEv = events.find(e => Number(e.event) === gw - 1);
+        const thisEv = events.find(e => Number(e.event) === hgw);
+        const prevEv = events.find(e => Number(e.event) === hgw - 1);
         cumThis[d.entryId] = Number(thisEv?.total_points) || 0;
         cumPrev[d.entryId] = Number(prevEv?.total_points) || 0;
       });
@@ -5096,7 +5111,7 @@ const Render = {
       // ── COLUMN 1: Weekly highlights ──
       // 1. Manager of the Week
       const motw = gwData.reduce((a, b) => b.gwPts > a.gwPts ? b : a, gwData[0]);
-      items.push({ icon:'🎯', label:'Manager of the Week', val:`${motw.gwPts} pts`, sub:motw.name });
+      items.push({ icon:'🎯', label:'Manager of the Week', val:`${motw.gwPts} pts (GW${hgw})`, sub:motw.name });
 
       // 2. Biggest Rise
       const rise = gwData.reduce((a, b) => b._leagueDelta > a._leagueDelta ? b : a, gwData[0]);
@@ -5116,13 +5131,13 @@ const Render = {
       // 5. Best GW Score (Week)
       {
         const bestWeek = [...gwData].sort((a,b) => b.gwPts - a.gwPts)[0];
-        items.push({ icon:'⭐', label:'Best GW Score (Week)', val:`${bestWeek.gwPts} pts`, sub:bestWeek.name, cls:'s-hi' });
+        items.push({ icon:'⭐', label:'Best GW Score (Week)', val:`${bestWeek.gwPts} pts (GW${hgw})`, sub:bestWeek.name, cls:'s-hi' });
       }
 
       // 6. Worst GW Score (Week)
       {
-        const worstWeek = [...gwData].sort((a,b) => a.gwPts - b.gwPts)[0];
-        items.push({ icon:'💔', label:'Worst GW Score (Week)', val:`${worstWeek.gwPts} pts`, sub:worstWeek.name, cls:'s-lo' });
+        const worstWeek = [...gwData].filter(d => d.gwPts > 0).sort((a,b) => a.gwPts - b.gwPts)[0] || gwData[0];
+        items.push({ icon:'💔', label:'Worst GW Score (Week)', val:`${worstWeek.gwPts} pts (GW${hgw})`, sub:worstWeek.name, cls:'s-lo' });
       }
 
       // 7. Best GW Score (Season)
@@ -6464,13 +6479,13 @@ const UI = {
   },
 
   // Bump chart: gambar dipotong sesuai isi chart (bukan lebar card); lebar plot ikut jumlah GW
-  async _captureCard(el) {
-    return el.id === 'card-bumpchart' ? this._captureBumpFit(el) : this._captureDesktop(el);
+  async _captureCard(el, opts = {}) {
+    return el.id === 'card-bumpchart' ? this._captureBumpFit(el, opts) : this._captureDesktop(el, 1600, opts);
   },
 
-  async _captureBumpFit(el) {
+  async _captureBumpFit(el, captureOpts = {}) {
     const matrix = Store.leagueMatrix;
-    if (!matrix?.series?.length) return this._captureDesktop(el);
+    if (!matrix?.series?.length) return this._captureDesktop(el, 1600, captureOpts);
     Charts.buildBump(matrix, { compact: true });
     const wrap = el.querySelector('#bump-chart-wrap');
     const svg = wrap?.querySelector('.bump-svg');
@@ -6496,7 +6511,7 @@ const UI = {
         if (note) note.style.setProperty('width', cropW + 'px', 'important');
       }
       el.style.setProperty('width', 'max-content', 'important');
-      return await this._captureDesktop(el, 0, { fit: true });
+      return await this._captureDesktop(el, 0, { ...captureOpts, fit: true });
     } finally {
       saved.forEach(({ n, style }) => style ? n.setAttribute('style', style) : n.removeAttribute('style'));
       Charts.buildBump(matrix);
@@ -6534,26 +6549,29 @@ const UI = {
       el.style.maxWidth = minWidth + 'px';
     }
 
-    // Wait for reflow
-    await new Promise(r => setTimeout(r, 200));
+    let canvas;
+    try {
+      // Wait for reflow
+      await new Promise(r => setTimeout(r, 200));
 
-    const canvas = await html2canvas(el, {
-      backgroundColor: bgColor,
-      scale: 2,
-      ...(isMobile ? { width: minWidth, windowWidth: minWidth, scrollX: 0, scrollY: -window.scrollY } : {}),
-      ...(opts.fit ? { windowWidth: Math.max(window.innerWidth, Math.ceil(el.getBoundingClientRect().width) + 32) } : {}),
-      useCORS: true, allowTaint: true,
-    });
-
-    // Restore all styles
-    document.body.classList.remove('capture-desktop');
-    savedStyles.forEach(({ el: n, style }) => {
-      if (style) n.setAttribute('style', style);
-      else n.removeAttribute('style');
-    });
-    if (isMobile) {
-      if (origElStyle) el.setAttribute('style', origElStyle);
-      else el.removeAttribute('style');
+      canvas = await html2canvas(el, {
+        backgroundColor: bgColor,
+        scale: opts.scale || 2,
+        ...(isMobile ? { width: minWidth, windowWidth: minWidth, scrollX: 0, scrollY: -window.scrollY } : {}),
+        ...(opts.fit ? { windowWidth: Math.max(window.innerWidth, Math.ceil(el.getBoundingClientRect().width) + 32) } : {}),
+        useCORS: true, allowTaint: true,
+      });
+    } finally {
+      // Restore all styles (also on failure, so the next capture starts from a clean state)
+      document.body.classList.remove('capture-desktop');
+      savedStyles.forEach(({ el: n, style }) => {
+        if (style) n.setAttribute('style', style);
+        else n.removeAttribute('style');
+      });
+      if (isMobile) {
+        if (origElStyle) el.setAttribute('style', origElStyle);
+        else el.removeAttribute('style');
+      }
     }
 
     // On mobile portrait: rotate canvas 90° to produce a landscape image (bigger, sharper)
@@ -6760,47 +6778,93 @@ const UI = {
     gif.render();
   },
 
-  async shareAllLeague() {
-    const cardIds = ['card-bumpchart','card-highlights','card-standings','card-transfers'];
-    const cardTitles = ['Bump_Chart','Manager_Highlights','Standings','Transfer_Chips'];
-    const files = [];
-
-    // Show progress
-    const btn = document.getElementById('share-all-btn');
-    if (btn) { btn.textContent = '⏳ Capturing...'; btn.disabled = true; }
-
-    for (let i = 0; i < cardIds.length; i++) {
-      const el = document.getElementById(cardIds[i]);
-      if (!el) continue;
+  // Capture one card into a PNG File; retries at lower scale if html2canvas fails
+  // or the canvas is too large to encode (toBlob → null, common on mobile).
+  async _captureCardFile(el, name) {
+    for (const scale of [2, 1.5, 1]) {
       try {
-        const canvas = await this._captureCard(el);
-        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
-        files.push(new File([blob], `${cardTitles[i]}_GW${Store.currentGW||''}.png`, { type:'image/png' }));
-      } catch {}
-      if (btn) btn.textContent = `⏳ ${i+1}/${cardIds.length}`;
+        const canvas = await this._captureCard(el, { scale });
+        const blob = canvas?.width && canvas?.height
+          ? await new Promise(r => canvas.toBlob(r, 'image/png'))
+          : null;
+        if (blob && blob.size > 0) return new File([blob], name, { type: 'image/png' });
+        console.warn(`[ShareAll] ${el.id}: blob kosong pada scale ${scale}, coba ulang`);
+      } catch (e) {
+        console.error(`[ShareAll] ${el.id}: capture gagal pada scale ${scale}`, e);
+      }
+    }
+    return null;
+  },
+
+  async shareAllLeague() {
+    const btn = document.getElementById('share-all-btn');
+    const setBtn = (txt, dis) => { if (btn) { btn.textContent = txt; btn.disabled = dis; } };
+
+    // Files already captured but share was blocked (user-activation expired) → share them on this click
+    if (this._pendingShareFiles?.length) {
+      const files = this._pendingShareFiles;
+      this._pendingShareFiles = null;
+      setBtn('📤 Share All', false);
+      return this._shareFiles(files);
     }
 
-    if (btn) { btn.textContent = '📤 Share All'; btn.disabled = false; }
+    const cards = [
+      ['card-bumpchart',  'Bump_Chart'],
+      ['card-highlights', 'Manager_Highlights'],
+      ['card-standings',  'Standings'],
+      ['card-transfers',  'Transfer_Chips'],
+    ].filter(([id]) => document.getElementById(id));
+    const files = [];
+
+    setBtn('⏳ Capturing...', true);
+    try {
+      for (let i = 0; i < cards.length; i++) {
+        setBtn(`⏳ ${i+1}/${cards.length}`, true);
+        const [id, title] = cards[i];
+        const file = await this._captureCardFile(document.getElementById(id), `${title}_GW${Store.currentGW||''}.png`);
+        if (file) files.push(file);
+      }
+    } finally {
+      setBtn('📤 Share All', false);
+    }
 
     if (!files.length) return;
+    if (files.length < cards.length) console.warn(`[ShareAll] hanya ${files.length}/${cards.length} grafik berhasil di-capture`);
+    await this._shareFiles(files);
+  },
 
-    // Try native share with multiple files
-    if (navigator.share && navigator.canShare?.({files})) {
+  async _shareFiles(files) {
+    const btn = document.getElementById('share-all-btn');
+    if (navigator.share && navigator.canShare?.({ files })) {
       const leagueName = Store.leagueData?.league?.name || CFG.leagues[CFG.selectedLeagueIdx]?.name || 'FPL';
-      await navigator.share({
-        title: `${leagueName} — GW${Store.currentGW||''}`,
-        text: `FPL Dashboard League Report — GW${Store.currentGW||''}\n${window.location.href}`,
-        files
-      });
-    } else {
-      // Fallback: download all
-      files.forEach(f => {
-        const link = document.createElement('a');
-        link.download = f.name;
-        link.href = URL.createObjectURL(f);
-        link.click();
-        URL.revokeObjectURL(link.href);
-      });
+      try {
+        await navigator.share({
+          title: `${leagueName} — GW${Store.currentGW||''}`,
+          text: `FPL Dashboard League Report — GW${Store.currentGW||''}\n${window.location.href}`,
+          files
+        });
+      } catch (e) {
+        if (e?.name === 'NotAllowedError') {
+          // Capture took too long and the click's user-activation expired: ask for one more tap
+          this._pendingShareFiles = files;
+          if (btn) btn.textContent = `📤 Tap untuk share (${files.length})`;
+        } else if (e?.name !== 'AbortError') {
+          console.error('[ShareAll] share gagal', e);
+        }
+      }
+      return;
+    }
+    // Fallback: download all, staggered so the browser doesn't drop/cancel any of them
+    for (const f of files) {
+      const url = URL.createObjectURL(f);
+      const link = document.createElement('a');
+      link.download = f.name;
+      link.href = url;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      await new Promise(r => setTimeout(r, 400));
     }
   },
 
