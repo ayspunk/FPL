@@ -5043,7 +5043,15 @@ const Render = {
       // GW untuk statistik "Week": GW terakhir yang sudah SELESAI dan datanya lengkap.
       // GW yang sedang berjalan hanya punya poin parsial/snapshot (manajer yang
       // barisnya belum ada terhitung 0), sehingga Best/Worst jadi menyesatkan.
+      // FPL baru set event.finished setelah "data checked" (bisa berjam-jam setelah laga
+      // terakhir), jadi GW juga dianggap selesai bila semua fixture-nya finished_provisional.
       const finishedGWs = new Set((bs?.events || []).filter(e => e.finished).map(e => Number(e.id)));
+      const fixByGW = {};
+      (Store.fixtures || []).forEach(f => { (fixByGW[f.event] = fixByGW[f.event] || []).push(f); });
+      Object.keys(fixByGW).forEach(g => {
+        const fx = fixByGW[g];
+        if (g && fx.length && fx.every(f => f.finished || f.finished_provisional)) finishedGWs.add(Number(g));
+      });
       const histRows = (m) => {
         const h = Store.managerHistory[m.entryId] || Store.managerHistory[String(m.entryId)];
         return h?.current || (Array.isArray(h) ? h : []);
@@ -5055,6 +5063,9 @@ const Render = {
         if (have >= Math.ceil(managers.length * 0.8)) { hgw = g; break; }
       }
       this._highlightGW = hgw;
+      // Untuk GW berjalan yang baru selesai, history per manajer sering tertinggal
+      // (poin parsial); standings liga sudah berisi skor akhir -> pakai itu.
+      const useStand = hgw === gw && managers.every(m => Number.isFinite(Number(m.eventTotal)) && Number.isFinite(Number(m.total)));
       const gwData = [];
       managers.forEach(m => {
         const h = Store.managerHistory[m.entryId] || Store.managerHistory[String(m.entryId)];
@@ -5073,7 +5084,7 @@ const Render = {
         });
         gwData.push({
           entryId: m.entryId, name: mgrName(m.entryId),
-          gwPts: Number(thisGW?.points) || 0,
+          gwPts: useStand ? Number(m.eventTotal) : (Number(thisGW?.points) || 0),
           benchPts: Number(thisGW?.points_on_bench) || 0,
           gwTrans: Number(thisGW?.event_transfers) || 0,
           gwTransCost: Number(thisGW?.event_transfers_cost) || 0,
@@ -5091,7 +5102,8 @@ const Render = {
         const events = h?.current || (Array.isArray(h) ? h : []);
         const thisEv = events.find(e => Number(e.event) === hgw);
         const prevEv = events.find(e => Number(e.event) === hgw - 1);
-        cumThis[d.entryId] = Number(thisEv?.total_points) || 0;
+        const mm = managers.find(x => x.entryId == d.entryId);
+        cumThis[d.entryId] = useStand ? Number(mm.total) : (Number(thisEv?.total_points) || 0);
         cumPrev[d.entryId] = Number(prevEv?.total_points) || 0;
       });
       // Peringkat: total poin lebih tinggi menang, seri dipecah dengan jumlah
