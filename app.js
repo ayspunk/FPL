@@ -5001,17 +5001,17 @@ const Render = {
               <button id="bump-gif-btn" class="btn-share" onclick="UI.generateBumpGIF()" title="Download GIF animasi highlight per manajer">🎬 GIF</button>
             </div>
           </div>
-          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
+          <div class="hm-league-name">${ligaName} ${UI.gwStatusChip(Store.currentGW)}</div>
           <div id="bump-chart-wrap" class="bump-svg-wrap">${hasMatrix?H.loader('Membangun chart…'):H.info('Data ranking per GW belum tersedia.')}</div>
         </div>
         <div class="chart-card" id="card-highlights" style="max-height:${Math.max(440, (managers.length||10)*36+40)}px">
           <div class="chart-header"><div class="chart-title">🏆 Manager Highlights — GW ${Store.currentGW||'–'}</div>${UI.shareBar('card-highlights','Manager_Highlights')}</div>
-          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
+          <div class="hm-league-name">${ligaName} ${UI.gwStatusChip(Store.currentGW)}</div>
           <div id="manager-highlights" style="flex:1;overflow-y:auto">${this._managerHighlights()}</div>
         </div>
         <div class="chart-card" id="card-standings">
           <div class="chart-header"><div class="chart-title">🏅 Total Points Standings</div>${UI.shareBar('card-standings','Standings')}</div>
-          <div class="hm-league-name">${ligaName} · ${UI.gwStatusChip(Store.currentGW)}</div>
+          <div class="hm-league-name">${ligaName} ${UI.gwStatusChip(Store.currentGW)}</div>
           <div class="chart-canvas-wrap" style="min-height:${Math.max(280, (managers.length||10)*30)}px"><canvas id="chart-standings"></canvas></div>
         </div>
       </div>`;
@@ -6478,10 +6478,54 @@ const UI = {
     return { key:'upcoming', icon:'⚪', label:'Belum mulai', gw, detail:`GW ${gw} belum dimulai.` };
   },
 
-  gwStatusChip(gw) {
+  // Di chart/tabel cukup bulatan; narasi lengkap hanya di badge header (tooltip tetap ada).
+  gwStatusChip(gw = Store.currentGW) {
     const st = this.gwStatus(gw);
     if (!st) return '';
-    return `<span class="gw-status gw-status-${st.key}" title="${st.detail}">${st.icon} ${st.label}</span>`;
+    return `<span class="gw-status-dot" data-gw-status="${gw}" title="${st.label} — ${st.detail}">${st.icon}</span>`;
+  },
+
+  // Perbarui badge header + semua bulatan yang sudah ter-render (dipanggil setelah status berubah).
+  refreshGwStatusEls() {
+    this.renderGwStatus();
+    document.querySelectorAll('[data-gw-status]').forEach(el => {
+      const st = this.gwStatus(Number(el.dataset.gwStatus));
+      if (!st) return;
+      el.textContent = st.icon;
+      el.title = `${st.label} — ${st.detail}`;
+    });
+  },
+
+  // Data GitHub hanya diperbarui oleh cron GitHub Actions yang sering telat berjam-jam,
+  // sehingga status bisa tertahan di "Hampir final" padahal FPL sudah final. Bila status
+  // belum final, cek langsung ke FPL (lewat proxy) dan timpa flag status event/fixture saja.
+  async syncGwStatusLive() {
+    const gw = Store.currentGW;
+    const st = this.gwStatus(gw);
+    if (!st || st.key === 'final' || st.key === 'upcoming') return;
+    try {
+      const [bs, fx] = await Promise.all([
+        Fetch._net(CFG.FPL + 'bootstrap-static/'),
+        Fetch._net(CFG.FPL + `fixtures/?event=${gw}`),
+      ]);
+      if (bs?.events) {
+        for (const e of bs.events) {
+          const mine = Store.bootstrap?.events?.find(x => x.id === e.id);
+          if (mine) { mine.finished = e.finished; mine.data_checked = e.data_checked; }
+        }
+      }
+      if (Array.isArray(fx)) {
+        for (const f of fx) {
+          const mine = (Store.fixtures || []).find(x => x.id === f.id);
+          if (mine) Object.assign(mine, { started: f.started, finished: f.finished, finished_provisional: f.finished_provisional });
+        }
+      }
+      const now = this.gwStatus(gw);
+      if (now && now.key !== st.key) console.log(`[GW status] ${st.label} → ${now.label} (FPL live)`);
+      this.refreshGwStatusEls();
+    } catch (e) {
+      console.log('[GW status] cek live gagal:', e.message);
+    }
   },
 
   renderGwStatus() {
@@ -8273,6 +8317,7 @@ const App = {
     UI.buildGWSelect();
     UI.startDeadlineTimer();
     UI.startLivePolling();
+    if (Store.dataSource === 'github') UI.syncGwStatusLive();
 
     // ── Step 4: League data (background, concurrency=5) ──
     this.loadLeagueData(gw);

@@ -2052,3 +2052,4 @@ body.capture-desktop #app-header { display: none !important; }
   .onboarding-actions .btn { width: 100%; }
 }
 
+span.gw-status-dot { display:inline-block; font-size: 11px; line-height: 1; cursor: help; vertical-align: middle; }
