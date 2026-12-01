@@ -1,9 +1,16 @@
 name: Fetch FPL Data
 
 on:
+  # Pemicu utama: Cloudflare Worker (worker/) via workflow_dispatch — tepat waktu,
+  # tiap 30 menit saat GW berjalan. Cron GitHub di bawah hanya cadangan (sering telat).
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '0 */6 * * *'
   workflow_dispatch:
+
+# Run dari Worker dan cron cadangan bisa berdekatan — antre, jangan bentrok saat push.
+concurrency:
+  group: fetch-fpl
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -38,5 +45,6 @@ jobs:
           else
             TIMESTAMP=$(date -u +"%Y-%m-%d %H:%M UTC")
             git commit -m "📊 FPL data update: $TIMESTAMP"
+            git pull --rebase --autostash origin main
             git push
           fi
