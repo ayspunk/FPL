@@ -2,4 +2,13 @@ name = "fpl-proxy"
 main = "src/index.js"
 compatibility_date = "2026-09-07"
 
-# Worker ini tidak butuh KV, D1, atau binding apa pun — murni fetch passthrough.
+# Tidak butuh KV, D1, atau binding apa pun.
+# Secret: GH_TOKEN (untuk memicu GitHub Actions) — set lewat `npx wrangler secret put GH_TOKEN`.
+
+# Tiap 30 menit worker mengecek FPL; workflow fetch-fpl dipicu tiap tick saat GW
+# berjalan/belum final atau deadline dekat, selain itu cukup tiap 3 jam.
+[triggers]
+crons = ["*/30 * * * *"]
+
+[observability]
+enabled = true

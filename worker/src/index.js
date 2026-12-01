@@ -44,7 +44,70 @@ function json(body, status, origin, extra = {}) {
   });
 }
 
+// ── Pemicu GitHub Actions ──────────────────────────────────────────────
+// Cron GitHub Actions ('0 */3 * * *') sering telat/terlewat berjam-jam di repo
+// yang sepi. Worker ini memicu workflow lewat workflow_dispatch dengan jadwal
+// yang tepat waktu, dan lebih rapat saat GW sedang berjalan / belum final.
+// Secret yang dibutuhkan: GH_TOKEN (fine-grained PAT, repo ini saja, Actions: Read & write).
+const GH_REPO     = 'ayspunk/FPL';
+const GH_WORKFLOW = 'fetch-fpl.yml';
+const GH_REF      = 'main';
+const FPL_API     = 'https://fantasy.premierleague.com/api/';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+async function fplJSON(path) {
+  const r = await fetch(FPL_API + path, { headers: { 'User-Agent': UA, 'Accept': 'application/json' } });
+  if (!r.ok) throw new Error(`FPL ${path}: HTTP ${r.status}`);
+  return r.json();
+}
+
+// "Sibuk" = ada laga GW berjalan yang poinnya belum final, atau deadline GW
+// berikutnya tinggal < 3 jam (supaya data harga/status pemain segar sebelum deadline).
+async function isBusy(now) {
+  const bs = await fplJSON('bootstrap-static/');
+  const cur  = bs.events.find(e => e.is_current);
+  const next = bs.events.find(e => e.is_next);
+  if (next && Math.abs(new Date(next.deadline_time) - now) < 3 * 3600e3) return 'deadline dekat';
+  if (cur && !cur.data_checked) {
+    const fx = await fplJSON(`fixtures/?event=${cur.id}`);
+    if (fx.some(f => f.started)) return `GW ${cur.id} belum final`;
+  }
+  return null;
+}
+
+async function dispatchWorkflow(env, reason) {
+  if (!env.GH_TOKEN) throw new Error('Secret GH_TOKEN belum diset (npx wrangler secret put GH_TOKEN)');
+  const r = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`, {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${env.GH_TOKEN}`,
+      'Accept': 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'fpl-proxy-worker',
+    },
+    body: JSON.stringify({ ref: GH_REF }),
+  });
+  if (r.status !== 204) throw new Error(`GitHub dispatch: HTTP ${r.status} ${await r.text()}`);
+  console.log(`[cron] workflow dipicu (${reason})`);
+}
+
+// Dipanggil tiap 30 menit (lihat wrangler.toml). Saat sibuk → picu tiap tick;
+// saat sepi → hanya tiap 3 jam (menit 0, jam kelipatan 3 UTC).
+async function onSchedule(controller, env) {
+  const now = new Date(controller.scheduledTime);
+  const regular = now.getUTCMinutes() < 5 && now.getUTCHours() % 3 === 0;
+  let busy = null;
+  try { busy = await isBusy(now); }
+  catch (e) { console.log('[cron] cek FPL gagal, pakai jadwal reguler:', e.message); }
+  if (busy || regular) await dispatchWorkflow(env, busy || 'jadwal 3 jam');
+  else console.log('[cron] sepi, lewati');
+}
+
 export default {
+  async scheduled(controller, env, ctx) {
+    ctx.waitUntil(onSchedule(controller, env));
+  },
+
   async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin');
     const url = new URL(request.url);

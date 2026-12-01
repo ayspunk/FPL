@@ -74,3 +74,40 @@ Di `src/index.js`, bagian atas:
 
 Cache edge menahan request berulang ke FPL, jadi kuota 100k/hari praktis sulit
 tersentuh untuk pemakaian pribadi maupun satu liga.
+
+---
+
+## Cron: pemicu GitHub Actions
+
+Cron bawaan GitHub Actions sering telat atau terlewat berjam-jam, sehingga
+`data/*.json` bisa basi (mis. status GW tertahan di "Hampir final"). Worker ini
+punya handler `scheduled` yang memicu workflow `fetch-fpl.yml` via
+`workflow_dispatch`:
+
+- Cron worker: tiap 30 menit (`[triggers]` di `wrangler.toml`).
+- **Sibuk** (laga GW sudah mulai tapi `data_checked` belum true, atau deadline
+  GW berikutnya < 3 jam) → workflow dipicu tiap 30 menit.
+- **Sepi** → hanya tiap 3 jam (jam UTC kelipatan 3).
+- Cron GitHub (`0 */6 * * *`) tetap ada sebagai cadangan.
+
+### Setup sekali
+
+1. Buat **fine-grained personal access token** di
+   GitHub → Settings → Developer settings → Fine-grained tokens:
+   - Repository access: *Only select repositories* → `ayspunk/FPL`
+   - Permissions → Repository → **Actions: Read and write**
+2. Simpan sebagai secret worker lalu deploy:
+
+```
+cd worker
+npx wrangler login
+npx wrangler secret put GH_TOKEN     # tempel token-nya
+npx wrangler deploy
+```
+
+### Cek
+
+```
+npx wrangler tail                     # lihat log [cron] saat tick berjalan
+gh run list --workflow fetch-fpl.yml  # event "workflow_dispatch" = dari worker
+```
