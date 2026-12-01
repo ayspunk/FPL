@@ -80,7 +80,7 @@ async function dispatchWorkflow(env, reason) {
   const r = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`, {
     method: 'POST',
     headers: {
-      'Authorization': `Bearer ${env.GH_TOKEN}`,
+      'Authorization': `Bearer ${env.GH_TOKEN.trim()}`,
       'Accept': 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
       'User-Agent': 'fpl-proxy-worker',
