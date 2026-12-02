@@ -5012,7 +5012,7 @@ const Render = {
         <div class="chart-card" id="card-standings">
           <div class="chart-header"><div class="chart-title">🏅 Total Points Standings</div>${UI.shareBar('card-standings','Standings')}</div>
           <div class="hm-league-name">${ligaName} ${UI.gwStatusChip(Store.currentGW)}</div>
-          <div class="chart-canvas-wrap" style="min-height:${Math.max(280, (managers.length||10)*30)}px"><canvas id="chart-standings"></canvas></div>
+          <div id="standings-wrap" class="stb-wrap"></div>
         </div>
       </div>`;
   },
@@ -6381,73 +6381,26 @@ const Charts = {
 
   buildStandingsBar(managers) {
     this.destroy('standings');
-    const canvas=document.getElementById('chart-standings'); if(!canvas) return;
-    const sorted=[...managers].sort((a,b)=>b.total-a.total);
+    const wrap=document.getElementById('standings-wrap'); if(!wrap) return;
+    const sorted=[...managers].sort((a,b)=>(b.total||0)-(a.total||0));
     const myName=CFG.myTeamName.toLowerCase();
-    const labels=sorted.map(m=>m.entryName);
-    const tps   =sorted.map(m=>m.total||0);
-    const gwpts =sorted.map(m=>m.eventTotal||0);
-    const bgs   =labels.map(l=>l.toLowerCase().includes(myName)?'rgba(0,230,118,.8)':'rgba(68,138,255,.5)');
-    const gwBgs =labels.map(l=>l.toLowerCase().includes(myName)?'rgba(255,215,64,.85)':'rgba(255,215,64,.5)');
-
-    // Theme-aware grid/tick colors
-    const cs = getComputedStyle(document.documentElement);
-    const gridColor = cs.getPropertyValue('--border').trim() || 'rgba(30,48,72,.5)';
-    const tickColor = cs.getPropertyValue('--text3').trim() || '#4a6a88';
-    const labelColor = cs.getPropertyValue('--text2').trim() || '#7a9ab8';
-
-    Store.chartInstances['standings']=new Chart(canvas,{
-      type:'bar',
-      data:{labels, datasets:[
-        {
-          label:'Total Pts',
-          data:tps,
-          backgroundColor:bgs,
-          borderRadius:3,
-          xAxisID:'x',
-          order:2,
-        },
-        {
-          label:'GW Pts',
-          data:gwpts,
-          backgroundColor:gwBgs,
-          borderRadius:3,
-          xAxisID:'x2',
-          order:1,
-        },
-      ]},
-      options:{
-        indexAxis:'y',
-        responsive:true,
-        maintainAspectRatio:false,
-        plugins:{
-          legend:{labels:{color:labelColor,font:{size:10}}},
-          tooltip:{
-            callbacks:{
-              label: ctx => `${ctx.dataset.label}: ${ctx.raw} pts`,
-            }
-          },
-        },
-        scales:{
-          x:{
-            position:'bottom',
-            grid:{color:gridColor},
-            ticks:{color:tickColor,font:{size:10}},
-            title:{display:true, text:'Total Pts', color:tickColor, font:{size:10}},
-          },
-          x2:{
-            position:'top',
-            grid:{drawOnChartArea:false},
-            ticks:{color:'rgba(255,215,64,.7)',font:{size:9}},
-            title:{display:true, text:'GW Pts', color:'rgba(255,215,64,.7)', font:{size:10}},
-          },
-          y:{
-            grid:{color:gridColor+'33'},
-            ticks:{color:labelColor,font:{size:10}},
-          },
-        },
-      },
-    });
+    const maxTot=Math.max(1,...sorted.map(m=>m.total||0));
+    const gws=sorted.map(m=>m.eventTotal||0);
+    const gwMax=Math.max(...gws), gwMin=Math.min(...gws);
+    const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const rows=sorted.map((m,i)=>{
+      const tot=m.total||0, gw=m.eventTotal||0;
+      const me=(m.entryName||'').toLowerCase().includes(myName);
+      const gwCls=gwMax!==gwMin ? (gw===gwMax?' hi':gw===gwMin?' lo':'') : '';
+      return `<div class="stb-row${me?' me':''}">
+        <span class="stb-rank">${i+1}</span>
+        <span class="stb-name" title="${esc(m.entryName)}">${esc(m.entryName)}</span>
+        <span class="stb-tot">${tot.toLocaleString('id-ID')}</span>
+        <span class="stb-gw${gwCls}">${gw}</span>
+        <span class="stb-bar"><i style="width:${(tot/maxTot*100).toFixed(1)}%"></i></span>
+      </div>`;
+    }).join('');
+    wrap.innerHTML=`<div class="stb-row stb-head"><span class="stb-rank">#</span><span class="stb-name">Tim</span><span class="stb-tot">Total</span><span class="stb-gw">GW</span><span></span></div>${rows}`;
   },
 };
 

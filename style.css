@@ -2053,3 +2053,28 @@ body.capture-desktop #app-header { display: none !important; }
 }
 
 span.gw-status-dot { display:inline-block; font-size: 11px; line-height: 1; cursor: help; vertical-align: middle; }
+
+/* ── Total Points Standings: kolom angka di samping nama + bar ── */
+.stb-wrap { display: flex; flex-direction: column; gap: 2px; }
+.stb-row {
+  display: grid; grid-template-columns: 22px minmax(70px, 1.3fr) 48px 32px minmax(60px, 2fr);
+  align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 12px;
+}
+.stb-row:not(.stb-head):hover { background: var(--bg3); }
+.stb-head { font-size: 10px; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .5px; border-bottom: 1px solid var(--border); border-radius: 0; margin-bottom: 2px; }
+.stb-rank { color: var(--text3); text-align: right; font-family: 'JetBrains Mono', monospace; font-size: 11px; }
+.stb-name { color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.stb-tot, .stb-gw { text-align: right; font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
+.stb-tot { font-weight: 700; color: var(--text); }
+.stb-gw { color: var(--text2); }
+.stb-gw.hi { color: var(--green); font-weight: 700; }
+.stb-gw.lo { color: var(--red); font-weight: 700; }
+.stb-head .stb-tot, .stb-head .stb-gw { font-family: inherit; font-weight: 600; color: var(--text3); }
+.stb-bar { height: 10px; background: var(--bg3); border-radius: 3px; overflow: hidden; }
+.stb-bar i { display: block; height: 100%; background: var(--blue); opacity: .55; border-radius: 3px; }
+.stb-row.me { background: color-mix(in srgb, var(--green) 10%, transparent); }
+.stb-row.me .stb-name { color: var(--green); font-weight: 700; }
+.stb-row.me .stb-bar i { background: var(--green); opacity: .85; }
+@media (max-width: 480px) {
+  .stb-row { grid-template-columns: 18px minmax(60px, 1fr) 42px 28px minmax(40px, 1fr); gap: 6px; font-size: 11px; }
+}
