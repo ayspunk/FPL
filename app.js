@@ -6048,9 +6048,25 @@ const Render = {
       return { ...ga, scores, best: assignedChip, reason, afterWC };
     });
 
+    // Aturan chip dari bootstrap.chips: chip dengan >1 jendela = reset tiap paruh musim
+    const chipNames = { wildcard:'🃏 Wildcard', freehit:'🎯 Free Hit', bboost:'💺 Bench Boost', '3xc':'👑 Triple Captain' };
+    const chipWin = {};
+    (Store.bootstrap.chips || []).forEach(c => { (chipWin[c.name] ||= []).push(c); });
+    const chipRulesHtml = Object.keys(chipWin).length ? H.info(
+      '<b>Aturan chip musim ini</b><br>' + Object.entries(chipWin).map(([n, ws]) => {
+        ws.sort((a,b)=>a.start_event-b.start_event);
+        const tag = ws.length > 1
+          ? `<span style="color:var(--green)">reset tiap paruh musim</span>`
+          : `<span style="color:var(--gold)">1× semusim</span>`;
+        return `${chipNames[n]||n}: ${ws.map(w=>`GW${w.start_event}–${w.stop_event}`).join(' · ')} — ${tag}`;
+      }).join('<br>') + '<br><span class="dim">Chip paruh pertama hangus kalau tidak dipakai sebelum deadline GW' +
+      Math.min(...Object.values(chipWin).flat().map(w=>w.stop_event)) + '.</span>'
+    ) : '';
+
     // Build HTML
     let html = `
       <div class="section-title">Chip Recommendation — GW${gw} (${currentHalf})</div>
+      ${chipRulesHtml}
       <div class="eval-summary-strip">
         <div class="eval-stat"><div class="eval-stat-label">GW Saat Ini</div><div class="eval-stat-val">${gw}</div></div>
         <div class="eval-stat"><div class="eval-stat-label">Half</div><div class="eval-stat-val" style="color:var(--blue)">${currentHalf}</div></div>
@@ -6397,10 +6413,10 @@ const Charts = {
         <span class="stb-name" title="${esc(m.entryName)}">${esc(m.entryName)}</span>
         <span class="stb-tot">${tot.toLocaleString('id-ID')}</span>
         <span class="stb-gw${gwCls}">${gw}</span>
-        <span class="stb-bar"><i style="width:${(tot/maxTot*100).toFixed(1)}%"></i></span>
+        <span class="stb-bars"><span class="stb-bar"><i style="width:${(tot/maxTot*100).toFixed(1)}%"></i></span><span class="stb-bar gw"><i class="${gwCls.trim()}" style="width:${(gwMax>0?gw/gwMax*100:0).toFixed(1)}%"></i></span></span>
       </div>`;
     }).join('');
-    wrap.innerHTML=`<div class="stb-row stb-head"><span class="stb-rank">#</span><span class="stb-name">Tim</span><span class="stb-tot">Total</span><span class="stb-gw">GW</span><span></span></div>${rows}`;
+    wrap.innerHTML=`<div class="stb-row stb-head"><span class="stb-rank">#</span><span class="stb-name">Tim</span><span class="stb-tot">Total</span><span class="stb-gw">GW</span><span class="stb-legend"><b class="t"></b>Total <b class="g"></b>GW</span></div>${rows}`;
   },
 };
 
@@ -8383,7 +8399,12 @@ const App = {
         const key = entryIds.has(eid) ? eid : (entryIds.has(Number(eid)) ? Number(eid) : null);
         if (!key) return;
         if (!Store.managerHistory[key]) Store.managerHistory[key] = { current: [], chips: [] };
-        Store.managerHistory[key].current.push(row);
+        // Ganti baris GW yang sama, jangan push buta: history tim sendiri bisa sudah
+        // diisi dari API (loadMySquad), dan loader liga bisa jalan lebih dari sekali
+        // (ganti liga / retry) — dulu tiap GW jadi muncul dobel di Transfer Impact.
+        const cur = Store.managerHistory[key].current;
+        const i = cur.findIndex(r => Number(r.event) === Number(row.event));
+        if (i >= 0) cur[i] = row; else cur.push(row);
       });
       histOK = Object.keys(Store.managerHistory).length;
       console.log(`[League] GitHub history: ${histOK} managers`);
