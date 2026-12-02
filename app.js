@@ -4006,9 +4006,11 @@ const Render = {
     const last = gwData[gwData.length-1] || {};
     const netBenefit = totalImpact - totalHitCost;  // Net value of all transfers
     const isPositive = netBenefit >= 0;
+    const sumOf = k => gwData.reduce((s, d) => s + (d[k] || 0), 0);
 
     // Transfer detail rows (expandable)
-    const rows = gwData.map(d => {
+    // Terbaru di atas; kumulatif sudah dihitung urut naik di gwData
+    const rows = [...gwData].reverse().map(d => {
       const hasHit = d.hitCost > 0;
       const impCls = d.gwImpact > 0 ? 's-hi' : d.gwImpact < 0 ? 's-lo' : 'dim';
       const detailHtml = d.details.length ? d.details.map(t =>
@@ -4052,11 +4054,22 @@ const Render = {
       </div>
       <div class="table-wrap max-h">
         <table>
-          <thead><tr>
+          <thead class="ti-head"><tr>
             <th class="c">GW</th><th class="r">Poin GW</th><th class="r">Hit</th><th class="r">Net</th>
             ${hasImpact?'<th class="r" style="color:var(--blue)" title="Poin jika tetap pakai pemain lama">No-Trans</th><th class="r" title="Selisih poin pemain baru vs lama">Impact</th>':''}
             <th class="r">Trans</th><th class="r">Bench</th>
             <th class="r" style="color:var(--green)">Cum Net</th>
+          </tr>
+          <tr class="ti-total">
+            <td class="c">Total</td>
+            <td class="mono r">${sumOf('gwPts')}</td>
+            <td class="mono r ${totalHitCost>0?'s-lo':'dim'}">${totalHitCost>0?'-'+totalHitCost:'–'}</td>
+            <td class="mono r">${sumOf('netPts')}</td>
+            ${hasImpact?`<td class="mono r" style="color:var(--blue)">${sumOf('noTransPts')}</td>`:''}
+            ${hasImpact?`<td class="mono r ${totalImpact>0?'s-hi':totalImpact<0?'s-lo':'dim'}">${totalImpact>0?'+':''}${totalImpact}</td>`:''}
+            <td class="mono r">${totalTrans||'–'}</td>
+            <td class="mono r">${sumOf('benchPts')||'–'}</td>
+            <td class="mono r" style="color:var(--green)">${last.cumActual||0}</td>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>

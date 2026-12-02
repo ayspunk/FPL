@@ -2089,3 +2089,9 @@ span.gw-status-dot { display:inline-block; font-size: 11px; line-height: 1; curs
 .stb-legend b { display: inline-block; width: 10px; height: 6px; border-radius: 2px; margin-left: 6px; }
 .stb-legend b.t { background: var(--blue); opacity: .55; margin-left: 0; }
 .stb-legend b.g { background: var(--gold); opacity: .7; }
+
+/* Transfer Impact: header + baris total menempel bersama saat scroll */
+thead.ti-head { position: sticky; top: 0; z-index: 2; }
+thead.ti-head th { position: static; }
+tr.ti-total td { background: var(--bg3); font-weight: 700; color: var(--text); border-bottom: 2px solid var(--border2); padding-top: 7px; padding-bottom: 7px; }
+tr.ti-total td.c { font-size: 10px; letter-spacing: 1px; text-transform: uppercase; color: var(--text2); }
