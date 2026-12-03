@@ -595,31 +595,72 @@ const Fetch = {
 // ═══════════════════════════════════════════════════════
 const Process = {
 
-  // ── FDR strength helper (shared) ───────────────────────
-  // FPL leaves strength_attack_*/strength_defence_* at 0 for every team very
-  // early in a season (its model hasn't seen enough matches yet), which used to
-  // flatten every FDR value to a constant "3". strength_overall_* IS populated
-  // from day one, so fall back to it when the split atk/def fields are degenerate.
-  // Self-heals once FPL starts populating the split fields again.
-  fdrCalc(bs) {
-    const teams  = bs.teams;
-    const strDef = teams.flatMap(t => [t.strength_defence_home, t.strength_defence_away]);
-    const strAtk = teams.flatMap(t => [t.strength_attack_home, t.strength_attack_away]);
+  // ── Team strength model (shared) ───────────────────────
+  // FPL's own strength fields are unreliable: strength_attack_*/strength_defence_*
+  // stay 0 for every team for much of the season, and strength_overall_* is a
+  // pre-season rating that ignores actual results (a bottom-3 side can still be
+  // rated "average"). So strength is computed from real results: goals scored /
+  // conceded per game, split home/away, relative to the league average. Each team
+  // is shrunk toward a prior (FPL's split atk/def when populated, else overall) by
+  // K pseudo-games, so early-season values don't swing on 1–2 matches.
+  // Ratios: 1.00 = league average; atk higher = scores more, def higher = concedes less.
+  // Keep in sync with teamStrength() in scripts/fetch-fpl.js.
+  teamStrength(teams, fixtures) {
+    const K = 4;
+    const done = (fixtures||[]).filter(f => f.finished && f.team_h_score!=null && f.team_a_score!=null);
+    const s = {};
+    teams.forEach(t => { s[t.id] = {hp:0,hgf:0,hga:0,ap:0,agf:0,aga:0}; });
+    done.forEach(f => {
+      const h=s[f.team_h], a=s[f.team_a]; if(!h||!a) return;
+      h.hp++; h.hgf+=f.team_h_score; h.hga+=f.team_a_score;
+      a.ap++; a.agf+=f.team_a_score; a.aga+=f.team_h_score;
+    });
+    const avgH = done.length ? done.reduce((x,f)=>x+f.team_h_score,0)/done.length : 1.5;
+    const avgA = done.length ? done.reduce((x,f)=>x+f.team_a_score,0)/done.length : 1.2;
+    const mean = a => a.reduce((x,y)=>x+y,0)/a.length;
     const degenerate = arr => new Set(arr).size <= 1;
-    const useOverall = degenerate(strDef) || degenerate(strAtk);
-    const atkArr = useOverall ? teams.flatMap(t => [t.strength_overall_home, t.strength_overall_away]) : strAtk;
-    const defArr = useOverall ? teams.flatMap(t => [t.strength_overall_home, t.strength_overall_away]) : strDef;
-    const [mnA,mxA] = [Math.min(...atkArr), Math.max(...atkArr)];
-    const [mnD,mxD] = [Math.min(...defArr), Math.max(...defArr)];
-    const nFDR  = (v,mn,mx) => mn===mx ? 3 : +(1+(v-mn)/(mx-mn)*4);
-    const atkOf = (opp,isHome) => useOverall ? (isHome?opp.strength_overall_away:opp.strength_overall_home) : (isHome?opp.strength_attack_away:opp.strength_attack_home);
-    const defOf = (opp,isHome) => useOverall ? (isHome?opp.strength_overall_away:opp.strength_overall_home) : (isHome?opp.strength_defence_away:opp.strength_defence_home);
+    const splitOk = !degenerate(teams.flatMap(t=>[t.strength_attack_home,t.strength_attack_away]))
+                 && !degenerate(teams.flatMap(t=>[t.strength_defence_home,t.strength_defence_away]));
+    const prior = (key) => { const m = mean(teams.map(t=>t[key]||0)) || 1; return t => (t[key]||m)/m; };
+    const pAH = prior(splitOk?'strength_attack_home':'strength_overall_home');
+    const pAA = prior(splitOk?'strength_attack_away':'strength_overall_away');
+    const pDH = prior(splitOk?'strength_defence_home':'strength_overall_home');
+    const pDA = prior(splitOk?'strength_defence_away':'strength_overall_away');
+    const out = {};
+    teams.forEach(t => {
+      const x = s[t.id];
+      const atkH = (x.hgf + K*avgH*pAH(t)) / (x.hp+K) / avgH;
+      const atkA = (x.agf + K*avgA*pAA(t)) / (x.ap+K) / avgA;
+      const defH = avgA / ((x.hga + K*avgA/pDH(t)) / (x.hp+K));
+      const defA = avgH / ((x.aga + K*avgH/pDA(t)) / (x.ap+K));
+      out[t.id] = {atkH, atkA, defH, defA, ovr:(atkH+atkA+defH+defA)/4, played:x.hp+x.ap};
+    });
+    return out;
+  },
+
+  // ── FDR helper (shared) ────────────────────────────────
+  // FDR 1–5 from the results-based strength model above (log ratio, z-scored over
+  // all teams' home+away values). DEF and ATK now differ: DEF = opponent's attack,
+  // ATK = opponent's defence; OVR = their average.
+  fdrCalc(bs, fixtures = Store.fixtures) {
+    const st = this.teamStrength(bs.teams, fixtures);
+    const vals = Object.values(st);
+    const atkArr = vals.flatMap(v => [Math.log(v.atkH), Math.log(v.atkA)]);
+    const defArr = vals.flatMap(v => [Math.log(v.defH), Math.log(v.defA)]);
+    // z-score: league average = 3, ±2σ = 1 / 5 (clamped)
+    const ms = arr => { const m = arr.reduce((x,y)=>x+y,0)/arr.length;
+      return [m, Math.sqrt(arr.reduce((x,y)=>x+(y-m)**2,0)/arr.length)]; };
+    const [mnA,mxA] = ms(atkArr), [mnD,mxD] = ms(defArr);
+    const nFDR  = (v,m,sd) => sd ? Math.min(5, Math.max(1, 3+(v-m)/sd)) : 3;
+    // the opponent plays away when I'm home, and vice versa
+    const atkOf = (opp,isHome) => Math.log(isHome ? st[opp.id].atkA : st[opp.id].atkH);
+    const defOf = (opp,isHome) => Math.log(isHome ? st[opp.id].defA : st[opp.id].defH);
     return {
-      useOverall,
+      strength: st,
       // difficulty for MY defenders (clean sheet chance) — driven by opponent's attack
-      fdrDef: (opp, isHome, dp=2) => opp ? +nFDR(atkOf(opp,isHome), mnA, mxA).toFixed(dp) : 3,
+      fdrDef: (opp, isHome, dp=2) => opp && st[opp.id] ? +nFDR(atkOf(opp,isHome), mnA, mxA).toFixed(dp) : 3,
       // difficulty for MY attackers (goal threat) — driven by opponent's defence
-      fdrAtk: (opp, isHome, dp=2) => opp ? +nFDR(defOf(opp,isHome), mnD, mxD).toFixed(dp) : 3,
+      fdrAtk: (opp, isHome, dp=2) => opp && st[opp.id] ? +nFDR(defOf(opp,isHome), mnD, mxD).toFixed(dp) : 3,
     };
   },
 
@@ -632,7 +673,7 @@ const Process = {
     bs.teams.forEach(t => { teamMap[t.id] = t; });
 
     // FDR normalization (falls back to overall strength early-season, see fdrCalc)
-    const fc = this.fdrCalc(bs);
+    const fc = this.fdrCalc(bs, fixtures);
 
     // Build next fixture map per team (detect DGW, normal, blank)
     const teamFix = {};
@@ -1152,9 +1193,9 @@ const Process = {
     if (!bs || !fixtures) return [];
     const teamMap = {};
     const playerMap = {};
-    // t.strength is null very early in a season (FPL's model hasn't caught up yet) —
-    // fall back to the average of strength_overall_home/away, which is populated from day one.
-    const strengthOf = t => t.strength || Math.round(((t.strength_overall_home||0)+(t.strength_overall_away||0))/2) || null;
+    // Strength = results-based model index (100 = league average), see teamStrength()
+    const st = this.teamStrength(bs.teams, fixtures);
+    const strengthOf = t => st[t.id] ? Math.round(st[t.id].ovr*100) : null;
     bs.teams.forEach(t => { teamMap[t.id] = { id:t.id, club:t.name, short:t.short_name, strength:strengthOf(t), p:0,w:0,d:0,l:0,gf:0,ga:0,gd:0,pts:0,results:[],matchDetails:[] }; });
     bs.elements.forEach(p => { playerMap[p.id] = p.web_name; });
     const finished = fixtures.filter(f => f.finished && f.team_h_score != null);
@@ -4592,15 +4633,12 @@ const Render = {
 
   // ── FDR Matrix ──────────────────────────────────────────
   fdrMatrix(type) {
-    // Try sheets pre-computed first — but skip it if it's degenerate (every value
-    // pinned at 3, from FPL's split attack/defence strength being unpopulated
-    // when all.json was generated) and use the live bootstrap-derived FDR instead.
+    // Prefer live bootstrap+fixtures (same model as the rest of the app); fall back
+    // to the pre-computed all.json matrix only when live data isn't loaded.
+    if (Store.bootstrap && Store.fixtures?.length) return this._fdrFromBootstrap(type);
     const sd = Store.sheetsData?.fdr?.[type];
-    const sdDegenerate = sd?.length && sd.every(t => (t.avg==null || t.avg===3) && (t.fixes||[]).flat().every(f=>!f || f.val===3));
-    if (sd?.length && !sdDegenerate) return this._renderFDRTable(sd, type.toUpperCase());
-    // Fall back to bootstrap-derived FDR
-    if (!Store.bootstrap) return H.info('FDR Matrix memerlukan FPL API. Klik Refresh.');
-    return this._fdrFromBootstrap(type);
+    if (sd?.length) return this._renderFDRTable(sd, type.toUpperCase());
+    return H.info('FDR Matrix memerlukan FPL API. Klik Refresh.');
   },
 
   _fdrFromBootstrap(type) {
@@ -4712,17 +4750,17 @@ const Render = {
     if (!Store.bootstrap) return H.info('Memerlukan FPL API.');
     const bs = Store.bootstrap;
     const fc = Process.fdrCalc(bs);
+    const st = fc.strength;
 
-    // Min-max normalization from actual data
-    const allVals = bs.teams.flatMap(t => [
-      t.strength_attack_home, t.strength_attack_away,
-      t.strength_defence_home, t.strength_defence_away
-    ]);
+    // Index: 100 = league average. Bars scaled over all four columns.
+    const idx = v => Math.round(v*100);
+    const allVals = Object.values(st).flatMap(v => [v.atkH, v.atkA, v.defH, v.defA].map(idx));
     const minV = Math.min(...allVals);
     const maxV = Math.max(...allVals);
     const range = maxV - minV || 1;
 
-    const makebar = (v,col) => {
+    const makebar = (raw,col) => {
+      const v = idx(raw);
       const pct = Math.round(((v - minV) / range) * 100);
       return `<div class="score-bar-wrap" style="min-width:100px">
         <div class="score-bar"><div class="score-bar-fill" style="width:${pct}%;background:${col}"></div></div>
@@ -4730,22 +4768,23 @@ const Render = {
       </div>`;
     };
 
-    const rows = [...bs.teams].sort((a,b)=>b.strength-a.strength).map((t,i) => {
+    const rows = [...bs.teams].sort((a,b)=>st[b.id].ovr-st[a.id].ovr).map((t,i) => {
+      const s = st[t.id];
       return `<tr>
         <td class="dim">${i+1}</td>
         <td style="font-weight:700">${t.short_name}</td>
         <td>${t.name}</td>
-        <td>${makebar(t.strength_attack_home,'var(--green)')}</td>
-        <td>${makebar(t.strength_attack_away,'var(--blue)')}</td>
-        <td>${makebar(t.strength_defence_home,'var(--gold)')}</td>
-        <td>${makebar(t.strength_defence_away,'var(--orange)')}</td>
-        <td class="c mono" style="font-weight:700">${t.strength}</td>
+        <td>${makebar(s.atkH,'var(--green)')}</td>
+        <td>${makebar(s.atkA,'var(--blue)')}</td>
+        <td>${makebar(s.defH,'var(--gold)')}</td>
+        <td>${makebar(s.defA,'var(--orange)')}</td>
+        <td class="c mono" style="font-weight:700">${idx(s.ovr)}</td>
+        <td class="c mono dim">${t.strength ?? '–'}</td>
       </tr>`;
     }).join('');
     return `
-      <div class="section-title">Team Strength Breakdown (FPL API)</div>
-      ${H.info('Nilai strength digunakan untuk kalkulasi FDR. Lebih tinggi = lebih kuat = lawan lebih sulit.')}
-      ${fc.useOverall ? H.info('⚠ FPL belum mempublikasikan attack/defence strength per tim untuk musim ini (semua bernilai 0) — kolom di bawah akan terlihat kosong. Kalkulasi FDR otomatis beralih memakai <b>strength_overall_home/away</b> sebagai gantinya, jadi tab FDR Matrix/Season Planner tetap akurat.') : ''}
+      <div class="section-title">Team Strength Breakdown</div>
+      ${H.info('Strength dihitung dari hasil pertandingan musim ini: gol dicetak (ATK) dan gol kebobolan (DEF, lebih tinggi = lebih jarang kebobolan) per laga, dipisah kandang/tandang, relatif terhadap rata-rata liga (<b>100 = rata-rata</b>). Awal musim ditarik ke rating FPL sebagai prior (setara 4 laga), jadi makin banyak laga makin mencerminkan performa nyata. Nilai ini dipakai untuk semua kalkulasi FDR. Kolom <b>FPL</b> = rating resmi FPL (1–5) sebagai pembanding.')}
       <div class="table-wrap max-h">
         <table>
           <thead><tr>
@@ -4755,6 +4794,7 @@ const Render = {
             <th><span style="color:var(--gold)">DEF Home</span></th>
             <th><span style="color:var(--orange)">DEF Away</span></th>
             <th class="c">Overall</th>
+            <th class="c" title="Rating resmi FPL (1–5)">FPL</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>
@@ -4770,7 +4810,7 @@ const Render = {
         <div class="table-wrap max-h"><table>
           <thead><tr><th class="c">#</th><th>Klub</th>
             <th class="c">P</th><th class="c">W</th><th class="c">D</th><th class="c">L</th>
-            <th class="c">GF</th><th class="c">GA</th><th class="c">GD</th><th class="c">Pts</th><th title="5 pertandingan terakhir: 🟩 Win · 🟨 Draw · 🟥 Loss">Form</th><th class="c">Strength</th>
+            <th class="c">GF</th><th class="c">GA</th><th class="c">GD</th><th class="c">Pts</th><th title="5 pertandingan terakhir: 🟩 Win · 🟨 Draw · 🟥 Loss">Form</th><th class="c" title="Strength dari hasil pertandingan (gol dicetak/kebobolan, kandang/tandang). 100 = rata-rata liga.">Strength</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table></div>`;
@@ -4785,7 +4825,7 @@ const Render = {
       <div class="table-wrap max-h"><table>
         <thead><tr><th class="c">#</th><th>Klub</th>
           <th class="c">P</th><th class="c">W</th><th class="c">D</th><th class="c">L</th>
-          <th class="c">GF</th><th class="c">GA</th><th class="c">GD</th><th class="c">Pts</th><th title="5 pertandingan terakhir: 🟩 Win · 🟨 Draw · 🟥 Loss">Form</th><th class="c">Strength</th>
+          <th class="c">GF</th><th class="c">GA</th><th class="c">GD</th><th class="c">Pts</th><th title="5 pertandingan terakhir: 🟩 Win · 🟨 Draw · 🟥 Loss">Form</th><th class="c" title="Strength dari hasil pertandingan (gol dicetak/kebobolan, kandang/tandang). 100 = rata-rata liga.">Strength</th>
         </tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`;

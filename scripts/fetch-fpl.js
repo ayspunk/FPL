@@ -200,6 +200,7 @@ async function main(){
 }
 
 function buildEPL(fx,teams){
+  const str=teamStrength(teams,fx);
   const tm={},st={};teams.forEach(t=>{tm[t.id]=t;st[t.id]={p:0,w:0,d:0,l:0,gf:0,ga:0,pts:0,form:''};});
   fx.filter(f=>f.finished).sort((a,b)=>a.event-b.event).forEach(f=>{
     const h=st[f.team_h],a=st[f.team_a];if(!h||!a)return;h.p++;a.p++;
@@ -209,8 +210,8 @@ function buildEPL(fx,teams){
     else{h.d++;a.d++;h.pts++;a.pts++;h.form+='D';a.form+='D';}
   });
   return Object.entries(st).map(([id,s])=>{const t=tm[+id]||{};
-    // t.strength is null very early in a season — fall back to avg overall strength
-    const strength=t.strength||Math.round(((t.strength_overall_home||0)+(t.strength_overall_away||0))/2)||null;
+    // results-based model index (100 = league average), see teamStrength()
+    const strength=str[+id]?Math.round(str[+id].ovr*100):null;
     return{...s,gd:s.gf-s.ga,form:s.form.slice(-5),club:t.name,short:t.short_name,strength};})
     .sort((a,b)=>b.pts-a.pts||b.gd-a.gd||b.gf-a.gf);
 }
@@ -219,27 +220,25 @@ function buildFDR(fx,teams){
   const tm={};teams.forEach(t=>{tm[t.id]=t;});
   const up=fx.filter(f=>!f.finished_provisional).sort((a,b)=>a.event-b.event);
   const gws=[...new Set(up.map(f=>f.event))].slice(0,8);
-  // FPL leaves strength_attack_*/strength_defence_* at 0 for every team very early
-  // in a season (its model hasn't seen enough matches yet), which flattens every
-  // FDR value to a constant "3". strength_overall_* IS populated from day one, so
-  // fall back to it when the split atk/def fields are degenerate. Self-heals once
-  // FPL starts populating the split fields again.
-  const sD=teams.flatMap(t=>[t.strength_defence_home,t.strength_defence_away]),sA=teams.flatMap(t=>[t.strength_attack_home,t.strength_attack_away]);
-  const degenerate=arr=>new Set(arr).size<=1;
-  const useOverall=degenerate(sD)||degenerate(sA);
-  const sO=teams.flatMap(t=>[t.strength_overall_home,t.strength_overall_away]);
-  const dArr=useOverall?sO:sD, aArr=useOverall?sO:sA;
-  const[nD,xD,nA,xA]=[Math.min(...dArr),Math.max(...dArr),Math.min(...aArr),Math.max(...aArr)];
-  const fdr=(v,n,x)=>n===x?3:+(1+(v-n)/(x-n)*4).toFixed(1);
-  const atkOf=(o,h)=>useOverall?(h?o.strength_overall_away:o.strength_overall_home):(h?o.strength_attack_away:o.strength_attack_home);
-  const defOf=(o,h)=>useOverall?(h?o.strength_overall_away:o.strength_overall_home):(h?o.strength_defence_away:o.strength_defence_home);
+  // Results-based strength model (see Process.teamStrength in app.js — keep in sync).
+  // FPL's strength_attack/defence_* stay 0 most of the season and strength_overall_*
+  // is a pre-season rating, so FDR derives from actual goals for/against instead.
+  const st=teamStrength(teams,fx);
+  const L=Math.log,vals=Object.values(st);
+  const aArr=vals.flatMap(v=>[L(v.atkH),L(v.atkA)]),dArr=vals.flatMap(v=>[L(v.defH),L(v.defA)]);
+  // z-score: league average = 3, ±2σ = 1 / 5 (clamped)
+  const ms=arr=>{const m=arr.reduce((x,y)=>x+y,0)/arr.length;return[m,Math.sqrt(arr.reduce((x,y)=>x+(y-m)**2,0)/arr.length)];};
+  const[[nA,xA],[nD,xD]]=[ms(aArr),ms(dArr)];
+  const fdr=(v,m,sd)=>sd?+Math.min(5,Math.max(1,3+(v-m)/sd)).toFixed(1):3;
+  const atkOf=(o,h)=>L(h?st[o.id].atkA:st[o.id].atkH);
+  const defOf=(o,h)=>L(h?st[o.id].defA:st[o.id].defH);
   const rows={def:[],atk:[],ovr:[]};
   teams.forEach(t=>{
     const fixes=gws.map(g=>{
       const fs=up.filter(f=>f.event===g&&(f.team_h===t.id||f.team_a===t.id));
       return fs.map(f=>{const h=f.team_h===t.id,o=tm[h?f.team_a:f.team_h];if(!o)return null;
-        return{opp:o.short_name,isHome:h,def:fdr(atkOf(o,h),nD,xD),
-          atk:fdr(defOf(o,h),nA,xA)};}).filter(Boolean);
+        return{opp:o.short_name,isHome:h,def:fdr(atkOf(o,h),nA,xA),
+          atk:fdr(defOf(o,h),nD,xD)};}).filter(Boolean);
     });
     ['def','atk','ovr'].forEach(type=>{
       const v=fixes.flat().map(f=>type==='def'?f.def:type==='atk'?f.atk:+((f.def+f.atk)/2).toFixed(1));
@@ -251,4 +250,25 @@ function buildFDR(fx,teams){
   return{...rows,gwLabels:gws.map(g=>`GW${g}`)};
 }
 
-main();
+function teamStrength(teams,fixtures){
+  const K=4,done=(fixtures||[]).filter(f=>f.finished&&f.team_h_score!=null&&f.team_a_score!=null);
+  const s={};teams.forEach(t=>{s[t.id]={hp:0,hgf:0,hga:0,ap:0,agf:0,aga:0};});
+  done.forEach(f=>{const h=s[f.team_h],a=s[f.team_a];if(!h||!a)return;
+    h.hp++;h.hgf+=f.team_h_score;h.hga+=f.team_a_score;a.ap++;a.agf+=f.team_a_score;a.aga+=f.team_h_score;});
+  const avgH=done.length?done.reduce((x,f)=>x+f.team_h_score,0)/done.length:1.5;
+  const avgA=done.length?done.reduce((x,f)=>x+f.team_a_score,0)/done.length:1.2;
+  const mean=a=>a.reduce((x,y)=>x+y,0)/a.length,degenerate=arr=>new Set(arr).size<=1;
+  const splitOk=!degenerate(teams.flatMap(t=>[t.strength_attack_home,t.strength_attack_away]))&&!degenerate(teams.flatMap(t=>[t.strength_defence_home,t.strength_defence_away]));
+  const prior=k=>{const m=mean(teams.map(t=>t[k]||0))||1;return t=>(t[k]||m)/m;};
+  const pAH=prior(splitOk?'strength_attack_home':'strength_overall_home'),pAA=prior(splitOk?'strength_attack_away':'strength_overall_away');
+  const pDH=prior(splitOk?'strength_defence_home':'strength_overall_home'),pDA=prior(splitOk?'strength_defence_away':'strength_overall_away');
+  const out={};
+  teams.forEach(t=>{const x=s[t.id];
+    const atkH=(x.hgf+K*avgH*pAH(t))/(x.hp+K)/avgH,atkA=(x.agf+K*avgA*pAA(t))/(x.ap+K)/avgA;
+    const defH=avgA/((x.hga+K*avgA/pDH(t))/(x.hp+K)),defA=avgH/((x.aga+K*avgH/pDA(t))/(x.ap+K));
+    out[t.id]={atkH,atkA,defH,defA,ovr:(atkH+atkA+defH+defA)/4};});
+  return out;
+}
+
+if(require.main===module)main();
+module.exports={buildFDR,buildEPL,teamStrength};
