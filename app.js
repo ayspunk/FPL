@@ -6607,35 +6607,54 @@ const UI = {
     });
   },
 
-  // Data GitHub hanya diperbarui oleh cron GitHub Actions yang sering telat berjam-jam,
-  // sehingga status bisa tertahan di "Hampir final" padahal FPL sudah final. Bila status
-  // belum final, cek langsung ke FPL (lewat proxy) dan timpa flag status event/fixture saja.
+  // Data GitHub hanya diperbarui oleh cron GitHub Actions yang sering telat berjam-jam:
+  // hasil pertandingan, statistik, dan poin pemain bisa ketinggalan, status tertahan di
+  // "Hampir final". Bila snapshot terdeteksi basi, ambil bootstrap + fixtures + live
+  // langsung dari FPL (lewat proxy) dan pakai sepenuhnya, lalu render ulang.
   async syncGwStatusLive() {
-    const gw = Store.currentGW;
-    const st = this.gwStatus(gw);
-    if (!st || st.key === 'final' || st.key === 'upcoming') return;
+    const now = Date.now();
+    // Ada laga yang mestinya sudah selesai (kick-off > ~2 jam lalu) tapi di snapshot belum
+    const missingResults = (Store.fixtures || []).some(f =>
+      f.kickoff_time && !f.finished_provisional && now - new Date(f.kickoff_time).getTime() > 115 * 60000);
+    const st = this.gwStatus(Store.currentGW);
+    const notFinal = st && st.key !== 'final' && st.key !== 'upcoming';
+    if (!missingResults && !notFinal) return;
     try {
       const [bs, fx] = await Promise.all([
-        Fetch._net(CFG.FPL + 'bootstrap-static/'),
-        Fetch._net(CFG.FPL + `fixtures/?event=${gw}`),
+        Fetch._net(CFG.FPL + 'bootstrap-static/', 12000),
+        Fetch._net(CFG.FPL + 'fixtures/', 12000),
       ]);
-      if (bs?.events) {
-        for (const e of bs.events) {
-          const mine = Store.bootstrap?.events?.find(x => x.id === e.id);
-          if (mine) { mine.finished = e.finished; mine.data_checked = e.data_checked; }
+      const bsOk = bs?.events?.length && bs?.elements?.length && bs?.teams?.length;
+      const fxOk = Array.isArray(fx) && fx.length;
+      if (!bsOk && !fxOk) { console.log('[Sync] FPL live tidak terjangkau, tetap pakai snapshot GitHub'); return; }
+
+      if (fxOk) {
+        Store.fixtures = fx;
+        // Klasemen all.json dihitung dari snapshot lama — hitung ulang dari fixtures segar
+        if (Store.sheetsData) delete Store.sheetsData.eplTable;
+      }
+      if (bsOk) {
+        Store.bootstrap = bs;
+        const gwEv = bs.events.find(e => e.is_current) || bs.events.find(e => e.is_next);
+        if (gwEv) {
+          Store.currentGW = gwEv.id;
+          const badge = document.getElementById('gw-badge');
+          if (badge) badge.textContent = `GW ${gwEv.id}`;
         }
       }
-      if (Array.isArray(fx)) {
-        for (const f of fx) {
-          const mine = (Store.fixtures || []).find(x => x.id === f.id);
-          if (mine) Object.assign(mine, { started: f.started, finished: f.finished, finished_provisional: f.finished_provisional });
-        }
-      }
-      const now = this.gwStatus(gw);
-      if (now && now.key !== st.key) console.log(`[GW status] ${st.label} → ${now.label} (FPL live)`);
+      const live = await Fetch._net(CFG.FPL + `event/${Store.currentGW}/live/`, 12000);
+      if (live?.elements) Store.liveEvent = live;
+
+      const { players } = Process.fromBootstrap(Store.bootstrap, Store.fixtures, Store.liveEvent);
+      Store.players = players;
+      Process.applyScores(players);
+      Store.dataSource = 'fpl';
+      this.setSrc('fpl');
       this.refreshGwStatusEls();
+      console.log(`[Sync] ✓ Snapshot GitHub basi — diganti data FPL live (bootstrap:${!!bsOk} fixtures:${!!fxOk} live:${!!live?.elements})`);
+      if (Nav.current !== 'settings') Nav.goTab(Nav.current);
     } catch (e) {
-      console.log('[GW status] cek live gagal:', e.message);
+      console.log('[Sync] cek live gagal:', e.message);
     }
   },
 
