@@ -2169,6 +2169,17 @@ const H = {
     return 'fdr-5';
   },
 
+  // Escape teks dari data eksternal sebelum disisipkan ke innerHTML
+  esc: v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])),
+
+  // Nama pemain yang bisa diklik → PlayerModal (lihat delegated listener di Modal.init).
+  // Tanpa id (mis. baris kosong) cukup render teks biasa.
+  pLink(p, label) {
+    const txt = label ?? p?.Player ?? '';
+    if (!p || p.id == null) return txt;
+    return `<span class="pl-link" data-pid="${p.id}">${txt}</span>`;
+  },
+
   teamTag:  t => `<span class="team-tag">${t||'?'}</span>`,
   posPill:  p => `<span class="pos-pill pos-${p}">${p}</span>`,
   numFmt:   (v,d=2) => v==null||v===''?'–':(+v).toFixed(d),
@@ -2193,6 +2204,404 @@ const H = {
     return 'var(--red)';
   },
 };
+
+// ═══════════════════════════════════════════════════════
+// 6b. MODAL (generik) + PLAYER MODAL
+// ═══════════════════════════════════════════════════════
+// Modal: bottom sheet di mobile, dialog di tengah di desktop.
+// Dipakai PlayerModal sekarang; popup tim (Phase 3) cukup memanggil Modal.open(html).
+const Modal = {
+  _root: null,
+  _isOpen: false,
+  _hasHist: false,     // true bila kita sudah push history state {fplModal:true}
+  _lastFocus: null,
+
+  _ensure() {
+    if (this._root) return this._root;
+    const r = document.createElement('div');
+    r.className = 'pm-root';
+    r.innerHTML = `
+      <div class="pm-backdrop"></div>
+      <div class="pm-panel" role="dialog" aria-modal="true">
+        <div class="pm-handle"></div>
+        <button class="pm-close" type="button" aria-label="Tutup">✕</button>
+        <div class="pm-body"></div>
+      </div>`;
+    r.querySelector('.pm-backdrop').addEventListener('click', () => this.close());
+    r.querySelector('.pm-close').addEventListener('click', () => this.close());
+    document.body.appendChild(r);
+    this._root = r;
+    return r;
+  },
+
+  // Listener global — dipasang sekali.
+  init() {
+    if (this._inited) return;
+    this._inited = true;
+    // Capture phase: klik nama pemain tidak boleh ikut memicu onclick baris
+    // (mis. baris kandidat Transfer Sim) — stopPropagation di sini mencegahnya.
+    document.addEventListener('click', e => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const pEl = t.closest('[data-pid]');
+      if (pEl && !pEl.closest('.pm-root')) {
+        const id = +pEl.dataset.pid;
+        if (id) {
+          e.stopPropagation();
+          e.preventDefault();
+          PlayerModal.open(id);
+        }
+        return;
+      }
+      // TODO Phase 3: const tEl = t.closest('[data-team]') → TeamModal.open(+tEl.dataset.team)
+    }, true);
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && this._isOpen) { e.preventDefault(); this.close(); }
+    });
+    window.addEventListener('popstate', () => {
+      // Back ditekan: kalau state teratas bukan milik kita, tutup modal.
+      if (this._isOpen && !(history.state && history.state.fplModal)) {
+        this._hasHist = false;
+        this._teardown();
+      }
+    });
+  },
+
+  open(html) {
+    const r = this._ensure();
+    r.querySelector('.pm-body').innerHTML = html;
+    r.querySelector('.pm-panel').scrollTop = 0;
+    r.querySelector('.pm-body').scrollTop = 0;
+    if (!this._isOpen) {
+      this._isOpen = true;
+      this._lastFocus = document.activeElement;
+      document.body.classList.add('pm-lock');
+      // Paksa reflow supaya transisi jalan
+      void r.offsetWidth;
+      r.classList.add('open');
+      try {
+        history.pushState({ fplModal: true }, '');
+        this._hasHist = true;
+      } catch { this._hasHist = false; }
+      r.querySelector('.pm-close').focus({ preventScroll: true });
+    }
+  },
+
+  isOpen() { return this._isOpen; },
+  body()   { return this._root ? this._root.querySelector('.pm-body') : null; },
+
+  close() {
+    if (!this._isOpen) return;
+    if (this._hasHist && history.state && history.state.fplModal) {
+      // popstate handler yang akan menutup
+      history.back();
+      return;
+    }
+    this._hasHist = false;
+    this._teardown();
+  },
+
+  _teardown() {
+    if (!this._isOpen) return;
+    this._isOpen = false;
+    this._root.classList.remove('open');
+    document.body.classList.remove('pm-lock');
+    const f = this._lastFocus;
+    this._lastFocus = null;
+    if (f && f.focus) { try { f.focus({ preventScroll: true }); } catch {} }
+    PlayerModal._cur = null;
+  },
+};
+
+const PlayerModal = {
+  _cur: null,
+  _histPromise: null,
+  POS: ['', 'GK', 'DEF', 'MID', 'FWD'],
+
+  _el(id)  { return Store.bootstrap?.elements?.find(e => e.id === id) || null; },
+  _team(i) { return Store.bootstrap?.teams?.find(t => t.id === i) || null; },
+  _short(i){ return this._team(i)?.short_name || '?'; },
+
+  async open(id) {
+    id = +id;
+    const el = this._el(id);
+    if (!el) { Modal.open(H.info('Data pemain belum dimuat.')); return; }
+    this._cur = id;
+    const scored = (Store.scoredPlayers || []).find(p => p.id === id)
+                || (Store.players || []).find(p => p.id === id) || null;
+    Modal.open(this._html(el, scored));
+    // Bagian async: form chart
+    let data = null;
+    try { data = await this._history(id); } catch (e) { console.log('[PlayerModal] history', e.message); }
+    if (this._cur !== id || !Modal.isOpen()) return;
+    const box = document.getElementById('pm-form');
+    if (box) box.innerHTML = this._formHtml(data);
+  },
+
+  // ── Foto dengan rantai fallback ──
+  _imgErr(img) {
+    const list = (img.dataset.fb || '').split('|').filter(Boolean);
+    if (list.length) {
+      const next = list.shift();
+      img.dataset.fb = list.join('|');
+      img.classList.toggle('pm-img-shirt', next.includes('/shirts/'));
+      img.src = next;
+      return;
+    }
+    img.style.display = 'none';
+    const fb = img.nextElementSibling;
+    if (fb) fb.style.display = 'flex';
+  },
+
+  _photoHtml(el, team) {
+    const isGK = el.element_type === 1;
+    const code = team?.code || 0;
+    const urls = [
+      `https://resources.premierleague.com/premierleague/photos/players/110x140/p${el.code}.png`,
+    ];
+    if (code) urls.push(`https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_${code}${isGK ? '_1' : ''}-110.webp`);
+    const first = `https://resources.premierleague.com/premierleague25/photos/players/110x140/${el.code}.png`;
+    const ini = H.esc(((el.first_name || '')[0] || '') + ((el.second_name || el.web_name || '')[0] || ''));
+    return `<div class="pm-photo">
+      <img src="${first}" data-fb="${urls.join('|')}" alt="" referrerpolicy="no-referrer" onerror="PlayerModal._imgErr(this)">
+      <div class="p-shirt sh-${H.esc(team?.short_name || 'default')}" style="display:none">${ini}</div>
+    </div>`;
+  },
+
+  // ── Konten sinkron ──
+  _html(el, scored) {
+    const team = this._team(el.team);
+    const pos  = this.POS[el.element_type] || '?';
+    const full = H.esc(`${el.first_name || ''} ${el.second_name || ''}`.trim());
+    const cc   = +el.cost_change_event || 0;
+    const ccH  = cc ? ` <span class="${cc > 0 ? 's-hi' : 's-lo'}" style="font-size:12px">${cc > 0 ? '▲' : '▼'}£${Math.abs(cc / 10).toFixed(1)}</span>` : '';
+
+    // Status / berita
+    let news = '';
+    if (el.status !== 'a' || el.news) {
+      const ch = el.chance_of_playing_next_round;
+      let cls = 'pm-news-red';
+      if (ch != null) cls = ch >= 75 ? 'pm-news-gold' : ch > 50 ? 'pm-news-orange' : ch === 50 ? 'pm-news-orange' : 'pm-news-red';
+      else if (el.status === 'd' || el.status === 'a') cls = 'pm-news-gold';
+      const chTxt = ch != null ? ` <b>(${ch}% kemungkinan main)</b>` : '';
+      news = `<div class="pm-news ${cls}">⚠ ${H.esc(el.news || 'Status: ' + el.status)}${chTxt}</div>`;
+    }
+
+    // Skuad saya
+    const mine = Store.myPicks?.picks?.find(x => x.element === el.id);
+    const mineH = mine
+      ? `<span class="pm-mine">✓ Di skuad saya${mine.is_captain ? ' · C' : mine.is_vice_captain ? ' · VC' : ''}</span>` : '';
+
+    const n  = (v, d = 2) => H.numFmt(v, d);
+    const box = (l, v, sub) => `<div class="pm-stat"><div class="pm-stat-v">${v}</div><div class="pm-stat-l">${l}</div>${sub ? `<div class="pm-stat-s">${sub}</div>` : ''}</div>`;
+    const stats = [
+      box('Poin', el.total_points ?? '–'),
+      box('PPG', n(el.points_per_game, 1)),
+      box('Form', n(el.form, 1)),
+      box('Menit', el.minutes ?? '–', `${el.starts ?? 0} mulai`),
+      box('Gol', el.goals_scored ?? 0),
+      box('Assist', el.assists ?? 0),
+      box('Clean Sheet', el.clean_sheets ?? 0),
+      box('Bonus', el.bonus ?? 0, `BPS ${el.bps ?? 0}`),
+    ];
+    if (pos === 'GK') {
+      stats.push(box('Saves', el.saves ?? 0), box('xGC/90', n(el.expected_goals_conceded_per_90)));
+    } else {
+      stats.push(box('xG/90', n(el.expected_goals_per_90)), box('xA/90', n(el.expected_assists_per_90)));
+    }
+    stats.push(box('xGI/90', n(el.expected_goal_involvements_per_90)));
+    if (pos === 'DEF') stats.push(box('xGC/90', n(el.expected_goals_conceded_per_90)));
+    if (pos !== 'GK')  stats.push(box('DefCon/90', n(el.defensive_contribution_per_90)));
+    stats.push(box('Kartu', `<span style="color:var(--gold)">${el.yellow_cards ?? 0}</span>/<span style="color:var(--red)">${el.red_cards ?? 0}</span>`, 'kuning/merah'));
+
+    // Model aplikasi
+    let model = '';
+    if (scored) {
+      const opp = scored.isBlank ? '<span style="color:var(--red)">⛔ Blank GW</span>'
+        : `${scored.isHome ? '🏠' : '✈'} ${H.esc(scored.opponent || '?')}${scored.isDGW ? ' <span style="color:var(--blue)">(DGW)</span>' : ''}`;
+      model = `<div class="pm-sec-title">Model Aplikasi</div>
+        <div class="pm-model">
+          <div><span class="pm-stat-l">GWScore</span><div class="mono ${H.scoreClass(scored.GWScore)}" style="font-size:22px;font-weight:800">${n(scored.GWScore)}</div></div>
+          <div><span class="pm-stat-l">Lawan berikut</span><div style="font-size:14px;font-weight:600">${opp}</div></div>
+          <div><span class="pm-stat-l">FDR</span><div><span class="pm-fdr ${H.fdrClass(scored.FDR_next)}">${n(scored.FDR_next, 1)}</span></div></div>
+        </div>`;
+    }
+
+    return `
+      <div class="pm-head">
+        ${this._photoHtml(el, team)}
+        <div class="pm-info">
+          <div class="pm-name">${H.esc(el.web_name)}</div>
+          <div class="pm-fullname dim">${full}</div>
+          <div class="pm-chips">
+            ${H.posPill(pos)} ${H.teamTag(team?.short_name)}
+            <span class="dim" style="font-size:12px">${H.esc(team?.name || '')}</span>
+          </div>
+          <div class="pm-price">£${((el.now_cost || 0) / 10).toFixed(1)}${ccH}
+            <span class="dim" style="font-size:12px;margin-left:8px">TSB ${H.pct(el.selected_by_percent)}</span></div>
+          ${mineH}
+        </div>
+      </div>
+      ${news}
+      <div class="pm-sec-title">Statistik Musim</div>
+      <div class="pm-stats">${stats.join('')}</div>
+      ${model}
+      <div class="pm-sec-title">Form (8 GW terakhir)</div>
+      <div id="pm-form">${H.loader('Memuat riwayat…')}</div>
+      <div class="pm-sec-title">Jadwal</div>
+      ${this._fixturesHtml(el)}
+      ${this._leagueHtml(el)}
+      <div class="pm-actions">
+        <button class="btn btn-secondary" type="button" onclick="PlayerModal.toTransferSim(${el.id})">🔄 Coba di Transfer Sim</button>
+      </div>`;
+  },
+
+  _fixturesHtml(el) {
+    const fx = Store.fixtures;
+    if (!Array.isArray(fx) || !fx.length) return '<div class="dim" style="font-size:12px">Jadwal belum dimuat.</div>';
+    const evs = Store.bootstrap?.events || [];
+    const nextGW = evs.find(e => e.is_next)?.id ?? ((Store.currentGW || 0) + 1);
+    const cells = [];
+    for (let gw = nextGW; gw < nextGW + 5 && gw <= 38; gw++) {
+      const list = fx.filter(f => f.event === gw && (f.team_h === el.team || f.team_a === el.team));
+      let inner;
+      if (!list.length) inner = '<span class="pm-fx pm-fx-blank">–</span>';
+      else inner = list.map(f => {
+        const home = f.team_h === el.team;
+        const opp  = this._short(home ? f.team_a : f.team_h);
+        const d    = (home ? f.team_h_difficulty : f.team_a_difficulty) || 3;
+        return `<span class="pm-fx fdx-${d}" title="FDR ${d}">${H.esc(opp)} <small>${home ? 'H' : 'A'}</small></span>`;
+      }).join('');
+      cells.push(`<div class="pm-fx-col"><div class="pm-fx-gw">GW${gw}</div>${inner}</div>`);
+    }
+    return `<div class="pm-fixtures">${cells.join('')}</div>`;
+  },
+
+  _leagueHtml(el) {
+    const uniq = new Set(Object.values(Store.leaguePicks || {}).filter(Boolean));
+    const total = uniq.size;
+    if (!total) return '';
+    let owned = 0, caps = 0;
+    uniq.forEach(pk => {
+      const arr = pk.picks || [];
+      if (arr.some(x => x.element === el.id)) owned++;
+      if (arr.some(x => x.element === el.id && x.is_captain)) caps++;
+    });
+    return `<div class="pm-sec-title">Liga Mini</div>
+      <div class="pm-league">Dimiliki <b>${owned}</b> dari <b>${total}</b> manajer liga (${(owned / total * 100).toFixed(0)}%) · Kapten oleh <b>${caps}</b></div>`;
+  },
+
+  // ── Riwayat poin (async, 3 lapis fallback) ──
+  async _history(id) {
+    // a) element-summary (cache in-memory dulu)
+    let sum = Store.playerFixtures[id];
+    if (!sum) {
+      try {
+        const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 8000));
+        sum = await Promise.race([Fetch.playerSummary(id), timeout]);
+        if (sum && sum.history) Store.playerFixtures[id] = sum;
+      } catch (e) { console.log('[PlayerModal] element-summary gagal:', e.message); sum = null; }
+    }
+    if (sum?.history?.length) return { rows: sum.history, src: 'api' };
+
+    // b) data/elem-hist.json (besar → dimuat sekali, tanpa Cache localStorage)
+    const eh = await this._loadElemHist();
+    const hr = eh && (eh[id] || eh[String(id)]);
+    if (hr?.length) return { rows: hr, src: 'hist' };
+
+    // c) live-all.json: hanya tp & mn
+    const la = Store._liveAllData;
+    if (la) {
+      const rows = [];
+      Object.keys(la).map(Number).sort((a, b) => a - b).forEach(gw => {
+        const e = (la[gw] || []).find(x => x.id === id);
+        if (e) rows.push({ round: gw, total_points: e.tp, minutes: e.mn, bonus: e.bn });
+      });
+      if (rows.length) return { rows, src: 'live' };
+    }
+    return null;
+  },
+
+  _loadElemHist() {
+    if (Store._elemHist) return Promise.resolve(Store._elemHist);
+    if (this._histPromise) return this._histPromise;
+    this._histPromise = (async () => {
+      const base = CFG.githubDataUrl || Fetch._detectGithubBase();
+      if (!base) return null;
+      try {
+        const r = await fetch(base + 'elem-hist.json', { signal: AbortSignal.timeout(25000) });
+        if (!r.ok) return null;
+        const d = await r.json();
+        Store._elemHist = d;
+        return d;
+      } catch (e) {
+        console.log('[PlayerModal] elem-hist gagal:', e.message);
+        return null;
+      }
+    })().finally(() => { if (!Store._elemHist) this._histPromise = null; });
+    return this._histPromise;
+  },
+
+  _formHtml(data) {
+    if (!data?.rows?.length) return '<div class="dim" style="font-size:12px">Riwayat pertandingan belum tersedia.</div>';
+    // Gabungkan baris per GW (DGW = beberapa baris dalam satu round)
+    const by = new Map();
+    data.rows.forEach(r => {
+      const g = by.get(r.round) || { round: r.round, pts: 0, mins: 0, g: 0, a: 0, cs: 0, bn: 0, dc: 0, opps: [], hasX: false };
+      g.pts  += +r.total_points || 0;
+      g.mins += +r.minutes || 0;
+      g.g    += +r.goals_scored || 0;
+      g.a    += +r.assists || 0;
+      g.cs   += +r.clean_sheets || 0;
+      g.bn   += +r.bonus || 0;
+      g.dc   += +r.defensive_contribution || 0;
+      if (r.opponent_team != null) {
+        const sc = (r.team_h_score != null && r.team_a_score != null) ? `${r.team_h_score}-${r.team_a_score}` : '–';
+        g.opps.push({ s: this._short(r.opponent_team), h: !!r.was_home, sc });
+        g.hasX = true;
+      }
+      by.set(r.round, g);
+    });
+    const last = [...by.values()].sort((a, b) => a.round - b.round).slice(-8);
+    const maxP = Math.max(6, ...last.map(g => g.pts));
+    const full = data.src !== 'live';
+    const bars = last.map(g => {
+      const h = Math.max(3, Math.round(Math.max(0, g.pts) / maxP * 64));
+      const opp = g.opps.length ? g.opps.map(o => `${H.esc(o.s)}${o.h ? 'H' : 'A'}`).join('+') : '';
+      return `<div class="pm-bar-col">
+        <div class="pm-bar-val ${H.ptsClass(g.pts)}">${g.pts}</div>
+        <div class="pm-bar-track"><div class="pm-bar ${H.ptsClass(g.pts)}" style="height:${h}px"></div></div>
+        <div class="pm-bar-gw">${g.round}</div>
+        <div class="pm-bar-opp">${opp || '&nbsp;'}</div>
+        <div class="pm-bar-min ${g.mins ? '' : 'zero'}">${g.mins}'</div>
+      </div>`;
+    }).join('');
+    const dash = v => (v === 0 || v) ? v : '–';
+    const trs = [...last].reverse().map(g => `<tr>
+      <td class="c">${g.round}</td>
+      <td>${g.opps.length ? g.opps.map(o => `${H.esc(o.s)} <span class="dim">${o.h ? 'H' : 'A'}</span>`).join(' + ') : '–'}</td>
+      <td class="c mono">${g.opps.length ? g.opps.map(o => o.sc).join(' · ') : '–'}</td>
+      <td class="mono r">${g.mins}</td>
+      <td class="mono r">${full ? g.g : '–'}</td><td class="mono r">${full ? g.a : '–'}</td>
+      <td class="mono r">${full ? g.cs : '–'}</td><td class="mono r">${dash(g.bn)}</td>
+      <td class="mono r">${full ? g.dc : '–'}</td>
+      <td class="mono r ${H.ptsClass(g.pts)}" style="font-weight:700">${g.pts}</td>
+    </tr>`).join('');
+    const srcTxt = { api: 'FPL API', hist: 'snapshot GitHub (elem-hist)', live: 'live-all (hanya poin & menit)' }[data.src];
+    return `<div class="pm-bars">${bars}</div>
+      <div class="pm-table-wrap"><table class="pm-table">
+        <thead><tr><th class="c">GW</th><th>Lawan</th><th class="c">Skor</th><th class="r">Mnt</th><th class="r">G</th><th class="r">A</th><th class="r">CS</th><th class="r">B</th><th class="r">DC</th><th class="r">Poin</th></tr></thead>
+        <tbody>${trs}</tbody></table></div>
+      <div class="dim" style="font-size:10px;margin-top:4px">Sumber: ${srcTxt}</div>`;
+  },
+
+  toTransferSim(id) {
+    Modal.close();
+    Store.subtab['other'] = 'transfersim';
+    Nav.goTab('other');
+  },
+};
+Modal.init();
 
 // ═══════════════════════════════════════════════════════
 // 7. RENDERERS
@@ -2327,7 +2736,7 @@ const Render = {
       return `<tr style="${opacity}" class="${isCap ? 'row-cap' : ''}">
         <td class="dim">${isBench ? `B${i+1}` : i+1}</td>
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:${isCap?800:600}">${p.Player}${badge}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
+        <td style="font-weight:${isCap?800:600}">${H.pLink(p)}${badge}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
         <td class="mono r" style="color:var(--blue)">${lpStr}</td>
@@ -2426,14 +2835,14 @@ const Render = {
                 ? `<span style="color:var(--blue)">2️⃣</span> ${pIn.isHome?'🏠':'✈'}${pIn.opponent||'?'}`
                 : `${pIn.isHome?'🏠':'✈'} ${pIn.opponent||'?'}`;
             return `<tr>
-              <td style="color:var(--green);font-weight:600">${pIn.Player}</td><td>${H.posPill(pIn.Position)}</td><td>${H.teamTag(pIn.Team)}</td>
+              <td style="color:var(--green);font-weight:600">${H.pLink(pIn)}</td><td>${H.posPill(pIn.Position)}</td><td>${H.teamTag(pIn.Team)}</td>
               <td class="mono r">${pIn.GWScore.toFixed(2)}</td>
               <td class="mono r" style="color:var(--blue)">${pIn._lpScore?.toFixed(2)||'–'}</td>
               <td class="mono dim r">${hIn.avgPts?.toFixed(1)||'–'}</td>
               <td class="c" style="font-size:11px">${fixIn}</td>
               <td class="mono dim r">£${pIn.Price.toFixed(1)}</td>
               <td class="c dim">↔</td>
-              <td style="color:var(--red)">${pOut.Player||'–'}</td><td>${pOut.Position?H.posPill(pOut.Position):''}</td><td>${pOut.Team?H.teamTag(pOut.Team):''}</td>
+              <td style="color:var(--red)">${pOut.Player?H.pLink(pOut):'–'}</td><td>${pOut.Position?H.posPill(pOut.Position):''}</td><td>${pOut.Team?H.teamTag(pOut.Team):''}</td>
               <td class="mono dim r">${pOut.GWScore!=null?pOut.GWScore.toFixed(2):'–'}</td><td class="mono dim r">${pOut.Price?'£'+pOut.Price.toFixed(1):'–'}</td>
             </tr>`;
           }).join('')}</tbody></table></div>` : ''}`;
@@ -2850,7 +3259,7 @@ const Render = {
       return `<tr>
         <td class="dim" style="width:32px">${i+1}</td>
         <td>${H.posPill(p.Position)}</td>
-        <td>${p.Player}${d}${live}</td>
+        <td>${H.pLink(p)}${d}${live}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td>
           <div class="score-bar-wrap">
@@ -3064,7 +3473,7 @@ const Render = {
         : '';
       return `<tr class="${cls}${isCap?' row-cap':''}${isVC?' row-vc':''}">
         <td style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--text3)">${slot}</td>
-        <td style="font-size:15px;font-weight:600">${p.Player}${d}${dgw}${badge}</td>
+        <td style="font-size:15px;font-weight:600">${H.pLink(p)}${d}${dgw}${badge}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
         <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
@@ -3093,7 +3502,7 @@ const Render = {
           : '';
         rows.push(`<tr style="opacity:0.6">
           <td style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--text4)">B${i+1}</td>
-          <td style="font-size:14px;color:var(--text3)">${p.Player}${d}</td>
+          <td style="font-size:14px;color:var(--text3)">${H.pLink(p)}${d}</td>
           <td>${H.teamTag(p.Team)}</td>
           <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
           <td class="mono r dim">${sc.toFixed(2)}</td>
@@ -3153,7 +3562,7 @@ const Render = {
       const tip = `${p.Player} (${p.Team})\n${p.Position} · £${p.Price.toFixed(1)}\nGWScore: ${p.GWScore.toFixed(2)}\nFDR: ${H.numFmt(p.FDR_next,1)} · ${p.isHome?'Home':'Away'} vs ${p.opponent||'?'}\nPPG: ${H.numFmt(p.PPG,1)} · xGI: ${H.numFmt(p.xGI,2)}${p.isBlank?' · ⛔ BLANK':''}${p.isDGW?' · 2️⃣ DGW':''}`;
       const oppLabel = p.isBlank ? '<span class="p-opp-blank">⛔</span>'
         : `<span class="p-opp-vs">${p.opponent||'?'}</span><span class="p-opp-ha">(${p.isHome?'H':'A'})</span>`;
-      return `<div class="player-chip" title="${tip}">
+      return `<div class="player-chip" data-pid="${p.id}" title="${tip}">
         <div class="p-shirt-img-wrap">
           <img class="p-shirt-img" src="${shirtUrl(p)}" alt="${p.Team}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
           <div class="p-shirt sh-${p.Team||'default'}" style="display:none">${p.Team||'?'}</div>
@@ -3366,7 +3775,7 @@ const Render = {
       const contrib = isCap ? pts*2 : pts;
       html += `<tr class="${isCap?'row-cap':''}">
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:600">${p.Player}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
+        <td style="font-weight:600">${H.pLink(p)}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
         <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
@@ -3406,7 +3815,7 @@ const Render = {
       const pct  = p.GWScore > 0 ? Math.min(100, Math.round(pts / p.GWScore * 100)) : 0;
       html += `<tr>
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:600">${p.Player}</td>
+        <td style="font-weight:600">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
         <td class="mono r ${H.ptsClass(p.livePoints)}" style="font-weight:700">${p.livePoints!=null?p.livePoints:'–'}</td>
@@ -3488,7 +3897,7 @@ const Render = {
       const arrow = type === 'rise' ? '📈' : '📉';
       return `<tr>
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:600">${p.Player}</td>
+        <td style="font-weight:600">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r">£${p.Price.toFixed(1)}</td>
         <td class="mono r" style="color:${type==='rise'?'var(--green)':'var(--red)'}">${p.costChange>=0?'+':''}${p.costChange.toFixed(1)}</td>
@@ -3563,7 +3972,7 @@ const Render = {
       return `<tr>
         <td class="dim">${i+1}</td>
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:600">${p.Player}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
+        <td style="font-weight:600">${H.pLink(p)}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
         <td class="mono r" style="color:var(--gold);font-weight:700">${diffScore.toFixed(2)}</td>
@@ -3639,7 +4048,7 @@ const Render = {
       return `<tr class="${i===0?'highlight-row':''}">
         <td style="font-size:16px;text-align:center">${medal||i+1}</td>
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:${i<3?700:400}">${p.Player}${p.doubt?'<span class="doubt-tag">⚠</span>':''}${p.isDGW?'<span style="color:var(--blue);font-size:10px"> 2GW</span>':''}</td>
+        <td style="font-weight:${i<3?700:400}">${H.pLink(p)}${p.doubt?'<span class="doubt-tag">⚠</span>':''}${p.isDGW?'<span style="color:var(--blue);font-size:10px"> 2GW</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="c">${p.isHome?'🏠':'✈'} <span class="dim" style="font-size:11px">${p.opponent}</span></td>
         <td class="mono r ${H.fdrClass(p.FDR_next)}" style="font-weight:700">${H.numFmt(p.FDR_next,1)}</td>
@@ -4307,7 +4716,7 @@ const Render = {
       return `<tr>
         <td class="dim">${i+1}</td>
         <td>${H.posPill(p.Position)}</td>
-        <td>${p.Player||'?'}${d}</td>
+        <td>${p.Player?H.pLink(p):'?'}${d}</td>
         <td>${H.teamTag(p.Team||p.Team2||'?')}</td>
         <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
         <td class="mono dim r">${H.numFmt(p['FDR Next']||p.FDR_next,1)}</td>
@@ -4378,7 +4787,7 @@ const Render = {
       return `<div class="rec-player-block">
         <div class="rec-header">
           <span class="pos-pill pos-${p.Position}">${p.Position}</span>
-          <span class="rec-player-name">${p.Player}</span>
+          <span class="rec-player-name">${H.pLink(p)}</span>
           <span class="dim" style="font-size:11px">${p.squad_role}</span>
           <span class="rec-score-badge">${H.numFmt(p.ScoutScore,2)}</span>
           <span class="rec-urgency">${p.TransferUrgency||''}</span>
@@ -4556,7 +4965,7 @@ const Render = {
       const crows = a.candidates.map(c => {
         const dCls = c.delta > 0 ? 's-hi' : c.delta < 0 ? 's-lo' : 'dim';
         return `<tr>
-          <td style="font-weight:600">${c.Player}${c.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
+          <td style="font-weight:600">${H.pLink(c)}${c.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
           <td>${H.teamTag(c.Team)}</td>
           <td class="mono r">£${c.Price.toFixed(1)}</td>
           <td class="mono r ${H.scoreClass(c.GWScore)}">${c.GWScore.toFixed(2)}</td>
@@ -4578,7 +4987,7 @@ const Render = {
       html += `<div class="rec-player-block ${a.urgCls}">
         <div class="rec-header">
           <span class="pos-pill pos-${a.Position}">${a.Position}</span>
-          <span class="rec-player-name">${a.Player}</span>
+          <span class="rec-player-name">${H.pLink(a)}</span>
           ${statusBadge}
           <span class="dim" style="font-size:11px">${a.squad_role}</span>
           <span class="rec-score-badge">${a.gwScore.toFixed(2)}</span>
@@ -4616,7 +5025,7 @@ const Render = {
         <div class="rec-candidates"><table>
           <thead><tr><th>Pemain</th><th>Tim</th><th class="r">£</th><th class="r">GWScore</th><th class="r">FDR</th><th class="c">H/A</th><th class="r">Form</th><th class="r">PPG</th></tr></thead>
           <tbody>${top5.map(p=>`<tr>
-            <td style="font-weight:600">${p.Player}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
+            <td style="font-weight:600">${H.pLink(p)}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
             <td>${H.teamTag(p.Team)}</td>
             <td class="mono r">£${p.Price.toFixed(1)}</td>
             <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
@@ -5581,7 +5990,7 @@ const Render = {
       }
       return `<div class="squad-card role-${roleKey} ${p.status==='d'?'status-d':''}">
         <div class="sc-role">${p.squad_role}${p.is_captain?' ⭐':p.is_vice_captain?' 🌟':''}</div>
-        <div class="sc-name">${p.Player}${d}</div>
+        <div class="sc-name">${H.pLink(p)}${d}</div>
         <div class="sc-meta">
           ${H.posPill(p.Position)}
           ${H.teamTag(p.Team)}
@@ -5665,7 +6074,7 @@ const Render = {
       const ptsHtml = hasLive && p.livePoints != null
         ? `<div class="p-chip-pts ${H.ptsClass(displayPts)}">${displayPts}${isCap?' (×2)':''}</div>`
         : '';
-      return `<div class="player-chip" title="${tip}">
+      return `<div class="player-chip" data-pid="${p.id}" title="${tip}">
         <div class="p-shirt-img-wrap">
           <img class="p-shirt-img" src="${shirtUrl(p)}" alt="${p.Team}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
           <div class="p-shirt sh-${p.Team||'default'}" style="display:none">${p.Team||'?'}</div>
@@ -5721,7 +6130,7 @@ const Render = {
                     : '';
                   return `<tr class="${p.is_captain?'row-cap':''}">
                     <td class="dim" style="font-size:11px;text-transform:uppercase">${p.squad_role}${p.is_captain?' ⭐':p.is_vice_captain?' 🌟':''}</td>
-                    <td style="font-weight:600">${p.Player}</td>
+                    <td style="font-weight:600">${H.pLink(p)}</td>
                     <td>${H.teamTag(p.Team)}</td>
                     <td class="dim" style="font-size:12px">${scored?.isHome?'🏠':'✈'} ${scored?.opponent||'?'}</td>
                     <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
@@ -5737,7 +6146,7 @@ const Render = {
                     ? `<td class="mono r dim">${p.livePoints!=null?p.livePoints:'–'}</td>`
                     : '';
                   return `<tr style="opacity:.6"><td class="dim" style="font-size:11px">Bench</td>
-                    <td>${p.Player}</td><td>${H.teamTag(p.Team)}</td><td></td>
+                    <td>${H.pLink(p)}</td><td>${H.teamTag(p.Team)}</td><td></td>
                     <td class="mono r dim">${sc.toFixed(2)}</td>${ptsCell}<td class="mono dim r">${H.numFmt(p.PPG,1)}</td><td class="mono dim r">£${p.Price.toFixed(1)}</td></tr>`;
                 }).join('')}
                 <tr class="row-total"><td>Total</td><td colspan="3"></td><td class="mono r" style="font-size:16px;font-weight:700;color:var(--green)">${totalScore.toFixed(2)}</td>${hasLive?`<td class="mono r" style="font-size:16px;font-weight:700;color:var(--gold)">${totalLiveWithCap}</td>`:''}<td></td><td></td></tr>
@@ -5810,7 +6219,7 @@ const Render = {
       const sc = p.GWScore || 0;
       return `<tr class="${isOut?'ts-out-row':''}">
         <td>${H.posPill(p.Position)}</td>
-        <td style="font-weight:600${isOut?';text-decoration:line-through;opacity:.5':''}">${p.Player}</td>
+        <td style="font-weight:600${isOut?';text-decoration:line-through;opacity:.5':''}">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(1)}</td>
         <td class="mono dim r">£${p.sellPrice.toFixed(1)}</td>
@@ -5825,7 +6234,7 @@ const Render = {
     // Incoming transfers
     const insRows = ts.ins.map(p => `<tr class="ts-in-row">
       <td>${H.posPill(p.Position)}</td>
-      <td style="font-weight:600">${p.Player}</td>
+      <td style="font-weight:600">${H.pLink(p)}</td>
       <td>${H.teamTag(p.Team)}</td>
       <td class="mono r ${H.scoreClass(p.GWScore)}">${(p.GWScore||0).toFixed(1)}</td>
       <td class="mono dim r">£${p.Price.toFixed(1)}</td>
@@ -5857,7 +6266,7 @@ const Render = {
         const scored = Store.scoredPlayers.find(sp=>sp.id===p.id);
         return `<tr class="ts-cand-row" onclick="UI.tsSelectIn(${p.id})" style="cursor:pointer">
           <td>${H.posPill(p.Position)}</td>
-          <td style="font-weight:600">${p.Player}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
+          <td style="font-weight:600">${H.pLink(p)}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
           <td>${H.teamTag(p.Team)}</td>
           <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
           <td class="mono dim r">${H.numFmt(p.FDR_next,1)}</td>
