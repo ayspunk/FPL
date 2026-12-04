@@ -186,6 +186,7 @@ const Store = {
   posFilter:     'ALL',
   searchQuery:   '',
   subtab:        {},
+  eplResGW:      null,   // GW dipilih di EPL › Hasil per GW
 
   // FPL raw data
   bootstrap:     null,   // bootstrap-static
@@ -2040,7 +2041,7 @@ const SUBTABS = {
   lineup:  [{k:'gwrec',l:'GW Recommendation'},{k:'gweval',l:'Evaluasi Poin'},{k:'gwscoring',l:'GW Scoring'},{k:'wlineup',l:'WLineUp'},{k:'optimize',l:'⚡ Optimize'},{k:'knapsack',l:'🎒 Best XV'},{k:'backtest',l:'📊 Backtest Report'}],
   scout:   [{k:'sscoring', l:'Scout Scoring'},{k:'srec',l:'Scout Recommendation'},{k:'swt',l:'Scout Weights'},{k:'soptimize',l:'⚡ Optimize'},{k:'price',l:'💰 Price Change'},{k:'diff',l:'🔮 Differentials'},{k:'captain',l:'👑 Captain Sim'}],
   fdr:     [{k:'fdr-ovr',l:'OVR Matrix'},{k:'fdr-def',l:'DEF Matrix'},{k:'fdr-atk',l:'ATK Matrix'},{k:'dgwplan',l:'⚡ DGW/BGW'},{k:'season',l:'📅 Season Planner'},{k:'fdrinfo',l:'Team Strength'}],
-  epl:     [],
+  epl:     [{k:'table',l:'Klasemen'},{k:'results',l:'⚽ Hasil per GW'}],
   league:  [{k:'rekap',    l:'Rekap'},             {k:'charts',   l:'Grafik'},   {k:'transfer',l:'Transfer & Chips'},{k:'h2h',l:'⚔ Head-to-Head'}],
   other:   [{k:'mysquad',l:'My Squad'},{k:'myformation',l:'My Formation'},{k:'transfersim',l:'🔄 Transfer Sim'},{k:'chiprec',l:'Chip Recommendation'},{k:'setforget',l:'📊 Transfer Impact'}],
   settings:[],
@@ -2205,7 +2206,7 @@ const Render = {
       scout:   { sscoring:this.scoutScoring, srec:this.scoutRec, swt:this.scoutWeight, soptimize:this.scoutOptimize, price:this.pricePredictor, diff:this.differentialFinder, captain:this.captainSimulator },
       fdr:     { 'fdr-def':()=>this.fdrMatrix('def'), 'fdr-atk':()=>this.fdrMatrix('atk'),
                  'fdr-ovr':()=>this.fdrMatrix('ovr'), fdrinfo:this.fdrInfo, season:this.seasonPlanner, dgwplan:this.dgwPlanner },
-      epl:     { null:this.epl },
+      epl:     { table:this.epl, results:this.eplResults },
       league:  { rekap:this.leagueRekap, charts:this.leagueCharts, transfer:this.leagueTransfer, h2h:this.headToHead },
       other:   { mysquad:this.otherSquad, myformation:this.myFormation, transfersim:this.transferSim, chiprec:this.otherChip, setforget:this.setAndForget },
       settings:{ null:this.settings },
@@ -4829,6 +4830,94 @@ const Render = {
         </tr></thead>
         <tbody>${rows}</tbody>
       </table></div>`;
+  },
+
+  // ── EPL Hasil Pertandingan per GW ─────────────────────
+  eplResults() {
+    const bs = Store.bootstrap, fx = Store.fixtures;
+    if (!bs || !fx?.length) return H.info('Hasil pertandingan memerlukan data fixture FPL.');
+    const gws = [...new Set(fx.map(f => f.event).filter(Boolean))].sort((a,b)=>a-b);
+    if (!gws.length) return H.info('Belum ada jadwal GW.');
+    // Default: GW terakhir yang sudah ada pertandingan dimulai
+    const started = fx.filter(f => f.started && f.event).map(f => f.event);
+    const defGW = started.length ? Math.max(...started) : (Store.currentGW || gws[0]);
+    let gw = Store.eplResGW;
+    if (!gws.includes(gw)) gw = gws.includes(defGW) ? defGW : gws[0];
+    Store.eplResGW = gw;
+
+    const team = {}; bs.teams.forEach(t => team[t.id] = t);
+    const pname = {}; bs.elements.forEach(p => pname[p.id] = p.web_name);
+    const esc = v => String(v ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+    const stat = (f, id) => f.stats?.find(s => s.identifier === id) || { h:[], a:[] };
+    const list = arr => (arr||[]).map(e => esc(pname[e.element]||'?') + (e.value > 1 ? ` ×${e.value}` : ''));
+
+    const matches = fx.filter(f => f.event === gw)
+      .sort((a,b) => (a.kickoff_time||'').localeCompare(b.kickoff_time||'') || a.id - b.id);
+    const fmtDay  = iso => iso ? new Date(iso).toLocaleDateString('id-ID', { weekday:'long', day:'numeric', month:'long' }) : 'Jadwal belum ditentukan';
+    const fmtTime = iso => iso ? new Date(iso).toLocaleTimeString('id-ID', { hour:'2-digit', minute:'2-digit' }) : 'TBD';
+
+    const done = matches.filter(f => f.finished || f.finished_provisional).length;
+    const goals = matches.reduce((s,f) => s + (f.team_h_score||0) + (f.team_a_score||0), 0);
+
+    const side = (f, k) => {
+      const g = list(stat(f,'goals_scored')[k]);
+      const og = list(stat(f,'own_goals')[k==='h'?'a':'h']).map(n => `${n} (OG)`);
+      const a = list(stat(f,'assists')[k]);
+      const y = list(stat(f,'yellow_cards')[k]);
+      const r = list(stat(f,'red_cards')[k]);
+      const out = [];
+      if (g.length || og.length) out.push(`<div>⚽ ${[...g, ...og].join(', ')}</div>`);
+      if (a.length) out.push(`<div class="er-dim">🅰 ${a.join(', ')}</div>`);
+      if (y.length) out.push(`<div class="er-dim">🟨 ${y.join(', ')}</div>`);
+      if (r.length) out.push(`<div class="er-red">🟥 ${r.join(', ')}</div>`);
+      return out.join('');
+    };
+
+    let lastDay = null;
+    const cards = matches.map(f => {
+      const h = team[f.team_h] || {}, a = team[f.team_a] || {};
+      const day = fmtDay(f.kickoff_time);
+      const dayHdr = day !== lastDay ? `<div class="er-day">${day}</div>` : '';
+      lastDay = day;
+      const hasScore = f.started && f.team_h_score != null;
+      const live = f.started && !(f.finished || f.finished_provisional);
+      let hc = '', ac = '';
+      if (hasScore && !live) {
+        if (f.team_h_score > f.team_a_score) { hc = 'er-win'; ac = 'er-loss'; }
+        else if (f.team_h_score < f.team_a_score) { hc = 'er-loss'; ac = 'er-win'; }
+      }
+      const status = live ? `<span class="er-live">LIVE ${f.minutes||0}'</span>`
+                   : hasScore ? `<span class="er-ft">FT</span>`
+                   : `<span class="er-ft">${fmtTime(f.kickoff_time)}</span>`;
+      const score = hasScore ? `${f.team_h_score} – ${f.team_a_score}` : 'vs';
+      const bonus = (stat(f,'bonus').h||[]).concat(stat(f,'bonus').a||[]).sort((x,y)=>y.value-x.value)
+        .map(e => `${esc(pname[e.element]||'?')} <b>${e.value}</b>`);
+      const hDet = hasScore ? side(f,'h') : '', aDet = hasScore ? side(f,'a') : '';
+      return `${dayHdr}<div class="er-card">
+        <div class="er-row">
+          <div class="er-team er-home ${hc}">${esc(h.name||'?')} <span class="epl-short">${esc(h.short_name||'')}</span></div>
+          <div class="er-score ${hasScore?'':'er-vs'}">${score}<div>${status}</div></div>
+          <div class="er-team er-away ${ac}"><span class="epl-short">${esc(a.short_name||'')}</span> ${esc(a.name||'?')}</div>
+        </div>
+        ${(hDet||aDet) ? `<div class="er-row er-detail"><div class="er-home">${hDet}</div><div></div><div class="er-away">${aDet}</div></div>` : ''}
+        ${bonus.length ? `<div class="er-bonus">⭐ Bonus: ${bonus.join(' · ')}</div>` : ''}
+      </div>`;
+    }).join('');
+
+    const idx = gws.indexOf(gw);
+    const prev = gws[idx-1], next = gws[idx+1];
+    const opts = gws.map(g => `<option value="${g}" ${g===gw?'selected':''}>GW ${g}</option>`).join('');
+    return `
+      <div class="er-head">
+        <div class="section-title" style="margin:0">Hasil Pertandingan — GW ${gw}</div>
+        <div class="er-nav">
+          <button class="btn btn-secondary btn-sm" ${prev?'':'disabled'} onclick="Store.eplResGW=${prev||gw};Render.panel('epl','results')">‹</button>
+          <select class="gw-select" onchange="Store.eplResGW=+this.value;Render.panel('epl','results')">${opts}</select>
+          <button class="btn btn-secondary btn-sm" ${next?'':'disabled'} onclick="Store.eplResGW=${next||gw};Render.panel('epl','results')">›</button>
+        </div>
+      </div>
+      <div class="er-summary">${done}/${matches.length} selesai · ${goals} gol${done ? ` · rata-rata ${(goals/Math.max(1,matches.filter(f=>f.started).length)).toFixed(1)} per laga` : ''}</div>
+      <div class="er-list">${cards || H.info('Tidak ada pertandingan di GW ini.')}</div>`;
   },
 
   _eplRow(t,pos) {
