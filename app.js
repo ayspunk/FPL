@@ -6706,7 +6706,22 @@ const UI = {
 
   // Bump chart: gambar dipotong sesuai isi chart (bukan lebar card); lebar plot ikut jumlah GW
   async _captureCard(el, opts = {}) {
-    return el.id === 'card-bumpchart' ? this._captureBumpFit(el, opts) : this._captureDesktop(el, 1600, opts);
+    if (el.id === 'card-bumpchart') return this._captureBumpFit(el, opts);
+    if (el.id === 'card-standings') return this._captureStandingsFit(el, opts);
+    return this._captureDesktop(el, 1600, opts);
+  },
+
+  // Standings: lebar ringkas & tinggi sesuai jumlah tim. Tanpa ini card ikut
+  // di-stretch setinggi Manager Highlights (satu baris grid) dan di HP dipaksa
+  // selebar 1600px, sehingga liga kecil jadi panjang dengan banyak ruang kosong.
+  async _captureStandingsFit(el, opts = {}) {
+    const saved = el.getAttribute('style');
+    Object.assign(el.style, { width: '640px', alignSelf: 'start', height: 'auto' });
+    try {
+      return await this._captureDesktop(el, 640, { ...opts, fit: true });
+    } finally {
+      if (saved != null) el.setAttribute('style', saved); else el.removeAttribute('style');
+    }
   },
 
   async _captureBumpFit(el, captureOpts = {}) {

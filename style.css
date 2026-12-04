@@ -2094,10 +2094,19 @@ body.capture-desktop #app-header { display: none !important; }
 span.gw-status-dot { display:inline-block; font-size: 11px; line-height: 1; cursor: help; vertical-align: middle; }
 
 /* ── Total Points Standings: kolom angka di samping nama + bar ── */
-.stb-wrap { display: flex; flex-direction: column; gap: 2px; }
+/* Satu grid bersama (subgrid) supaya kolom rata antar baris: kolom nama selebar nama
+   terpanjang (tidak terpotong / 2 baris), angka selebar isinya, sisa lebar untuk bar. */
+.stb-wrap {
+  display: grid; grid-template-columns: max-content minmax(60px, max-content) max-content max-content minmax(80px, 1fr);
+  column-gap: 10px; row-gap: 2px;
+}
 .stb-row {
-  display: grid; grid-template-columns: 22px minmax(70px, 1.3fr) 48px 32px minmax(60px, 2fr);
-  align-items: center; gap: 8px; padding: 4px 6px; border-radius: 6px; font-size: 12px;
+  grid-column: 1 / -1; display: grid; grid-template-columns: subgrid;
+  align-items: center; padding: 4px 6px; border-radius: 6px; font-size: 12px;
+}
+@supports not (grid-template-columns: subgrid) {
+  .stb-wrap { display: flex; flex-direction: column; gap: 2px; }
+  .stb-row { grid-template-columns: 22px minmax(70px, 1.3fr) 48px 32px minmax(60px, 2fr); gap: 8px; }
 }
 .stb-row:not(.stb-head):hover { background: var(--bg3); }
 .stb-head { font-size: 10px; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .5px; border-bottom: 1px solid var(--border); border-radius: 0; margin-bottom: 2px; }
@@ -2116,7 +2125,8 @@ span.gw-status-dot { display:inline-block; font-size: 11px; line-height: 1; curs
 .stb-row.me .stb-name { color: var(--green); font-weight: 700; }
 .stb-row.me .stb-bar:not(.gw) i { background: var(--blue-lt); opacity: 1; }
 @media (max-width: 480px) {
-  .stb-row { grid-template-columns: 18px minmax(60px, 1fr) 42px 28px minmax(40px, 1fr); gap: 6px; font-size: 11px; }
+  .stb-wrap { grid-template-columns: max-content minmax(60px, max-content) max-content max-content minmax(40px, 1fr); column-gap: 6px; }
+  .stb-row { font-size: 11px; }
 }
 
 .stb-bar.gw { height: 5px; }
