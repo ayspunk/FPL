@@ -2180,7 +2180,13 @@ const H = {
     return `<span class="pl-link" data-pid="${p.id}">${txt}</span>`;
   },
 
-  teamTag:  t => `<span class="team-tag">${t||'?'}</span>`,
+  // Tag tim; bila singkatan dikenal di bootstrap, bisa diklik → TeamModal.
+  teamTag(t) {
+    const known = t && Store.bootstrap?.teams?.some(x => x.short_name === t);
+    return known
+      ? `<span class="team-tag tm-link" data-team="${H.esc(t)}">${H.esc(t)}</span>`
+      : `<span class="team-tag">${t||'?'}</span>`;
+  },
   posPill:  p => `<span class="pos-pill pos-${p}">${p}</span>`,
   numFmt:   (v,d=2) => v==null||v===''?'–':(+v).toFixed(d),
   pct:      v => v==null?'–':`${(+v).toFixed(1)}%`,
@@ -2243,8 +2249,9 @@ const Modal = {
     document.addEventListener('click', e => {
       const t = e.target;
       if (!t || !t.closest) return;
+      // Klik di dalam modal juga berlaku: isi modal diganti (tanpa push history baru).
       const pEl = t.closest('[data-pid]');
-      if (pEl && !pEl.closest('.pm-root')) {
+      if (pEl) {
         const id = +pEl.dataset.pid;
         if (id) {
           e.stopPropagation();
@@ -2253,8 +2260,14 @@ const Modal = {
         }
         return;
       }
-      // TODO Phase 3: const tEl = t.closest('[data-team]') → TeamModal.open(+tEl.dataset.team)
+      const tEl = t.closest('[data-team]');
+      if (tEl && tEl.dataset.team) {
+        e.stopPropagation();
+        e.preventDefault();
+        TeamModal.open(tEl.dataset.team);
+      }
     }, true);
+    window.addEventListener('hashchange', () => this.handleHash(false));
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && this._isOpen) { e.preventDefault(); this.close(); }
     });
@@ -2267,11 +2280,14 @@ const Modal = {
     });
   },
 
-  open(html) {
+  // hash (mis. '#player/60') ikut dipasang di URL: pushState saat pertama dibuka,
+  // replaceState bila modal sudah terbuka (ganti isi), sehingga satu Back = tutup.
+  open(html, hash) {
     const r = this._ensure();
     r.querySelector('.pm-body').innerHTML = html;
     r.querySelector('.pm-panel').scrollTop = 0;
     r.querySelector('.pm-body').scrollTop = 0;
+    const url = hash ? location.pathname + location.search + hash : undefined;
     if (!this._isOpen) {
       this._isOpen = true;
       this._lastFocus = document.activeElement;
@@ -2280,10 +2296,43 @@ const Modal = {
       void r.offsetWidth;
       r.classList.add('open');
       try {
-        history.pushState({ fplModal: true }, '');
-        this._hasHist = true;
+        if (history.state && history.state.fplModal && hash && location.hash === hash) {
+          this._hasHist = true;   // masuk lewat Forward ke entri modal yang sama: jangan push lagi
+        } else {
+          history.pushState({ fplModal: true }, '', url);
+          this._hasHist = true;
+        }
       } catch { this._hasHist = false; }
       r.querySelector('.pm-close').focus({ preventScroll: true });
+    } else if (hash && this._hasHist) {
+      try { history.replaceState({ fplModal: true }, '', url); } catch {}
+    }
+  },
+
+  // Buka modal dari location.hash (#player/ID atau #team/SHORT).
+  // initial=true (load halaman): hash dibersihkan dulu dari entri awal supaya Back menutup modal.
+  handleHash(initial) {
+    const m = /^#(player|team)\/([A-Za-z0-9_-]+)$/.exec(location.hash || '');
+    if (!m || !Store.bootstrap) return;
+    if (initial) { try { history.replaceState(history.state, '', location.pathname + location.search); } catch {} }
+    if (m[1] === 'player') PlayerModal.open(+m[2]);
+    else TeamModal.open(m[2]);
+  },
+
+  // Salin / bagikan link; feedback inline di tombol.
+  async copyLink(btn, hash) {
+    const url = location.origin + location.pathname + hash;
+    const old = btn.dataset.l || btn.textContent;
+    btn.dataset.l = old;
+    const done = txt => { btn.textContent = txt; clearTimeout(btn._t); btn._t = setTimeout(() => { btn.textContent = old; }, 1800); };
+    const touch = window.matchMedia && matchMedia('(pointer:coarse)').matches;
+    try {
+      if (touch && navigator.share) { await navigator.share({ url }); done('Dibagikan ✓'); return; }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    try { await navigator.clipboard.writeText(url); done('Tersalin ✓'); }
+    catch {
+      try { if (navigator.share) { await navigator.share({ url }); done('Dibagikan ✓'); return; } } catch {}
+      done('Gagal menyalin');
     }
   },
 
@@ -2329,13 +2378,66 @@ const PlayerModal = {
     this._cur = id;
     const scored = (Store.scoredPlayers || []).find(p => p.id === id)
                 || (Store.players || []).find(p => p.id === id) || null;
-    Modal.open(this._html(el, scored));
+    Modal.open(this._html(el, scored), '#player/' + id);
     // Bagian async: form chart
     let data = null;
     try { data = await this._history(id); } catch (e) { console.log('[PlayerModal] history', e.message); }
     if (this._cur !== id || !Modal.isOpen()) return;
     const box = document.getElementById('pm-form');
     if (box) box.innerHTML = this._formHtml(data);
+    const pb = document.getElementById('pm-price');
+    if (pb) {
+      const h = this._priceHtml(data, el);
+      if (h) pb.innerHTML = h;
+      else { pb.previousElementSibling?.remove(); pb.remove(); }   // tanpa field value → sembunyikan
+    }
+  },
+
+  // ── Riwayat harga & transfer ──
+  _fmtK(v) {
+    const a = Math.abs(v), s = v > 0 ? '+' : v < 0 ? '−' : '';
+    if (a >= 1e6) return s + (a / 1e6).toFixed(2) + 'M';
+    if (a >= 1e3) return s + (a / 1e3).toFixed(1) + 'k';
+    return s + a;
+  },
+
+  _priceHtml(data, el) {
+    const rows = (data?.rows || []).filter(r => r.value != null);
+    if (!rows.length) return '';
+    // Satu titik per GW (DGW: baris terakhir); transfer dijumlah
+    const by = new Map();
+    rows.slice().sort((a, b) => a.round - b.round).forEach(r => {
+      const g = by.get(r.round) || { round: r.round, v: 0, bal: 0, hasBal: false };
+      g.v = r.value / 10;
+      if (r.transfers_balance != null) { g.bal += +r.transfers_balance || 0; g.hasBal = true; }
+      by.set(r.round, g);
+    });
+    const pts = [...by.values()];
+    const now = (el.now_cost || 0) / 10;
+    const start = (el.now_cost - (el.cost_change_start || 0)) / 10;
+    const diff = now - start;
+    const dH = Math.abs(diff) < 0.001 ? '<span class="dim">tetap</span>'
+      : `<span class="${diff > 0 ? 's-hi' : 's-lo'}">${diff > 0 ? '▲' : '▼'}£${Math.abs(diff).toFixed(1)}</span>`;
+    // Step chart SVG
+    const W = 300, Ht = 64, pad = 6;
+    const vals = [start, ...pts.map(p => p.v), now];
+    const mn = Math.min(...vals), mx = Math.max(...vals);
+    const span = (mx - mn) || 0.2;
+    const lo = mn - span * 0.15, hi = mx + span * 0.15;
+    const X = i => pad + (pts.length > 1 ? i / (pts.length - 1) : 0.5) * (W - pad * 2);
+    const Y = v => pad + (1 - (v - lo) / (hi - lo)) * (Ht - pad * 2);
+    let d = '';
+    pts.forEach((p, i) => {
+      d += i === 0 ? `${X(i).toFixed(1)},${Y(p.v).toFixed(1)}` : ` ${X(i).toFixed(1)},${Y(pts[i - 1].v).toFixed(1)} ${X(i).toFixed(1)},${Y(p.v).toFixed(1)}`;
+    });
+    const svg = `<svg class="pm-price-svg" viewBox="0 0 ${W} ${Ht}" preserveAspectRatio="none" role="img" aria-label="Harga per GW">
+      <polyline points="${d}" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/></svg>`;
+    const tr = pts.filter(p => p.hasBal).slice(-5).map(p =>
+      `<div class="pm-tr-col"><div class="pm-bar-gw">GW${p.round}</div><div class="mono ${p.bal > 0 ? 's-hi' : p.bal < 0 ? 's-lo' : 'dim'}">${this._fmtK(p.bal)}</div></div>`).join('');
+    return `<div class="pm-price-top"><span>£${start.toFixed(1)} → <b>£${now.toFixed(1)}</b> ${dH}</span>
+        <span class="dim" style="font-size:11px">GW${pts[0].round}–${pts[pts.length - 1].round}</span></div>
+      <div class="pm-price-chart">${svg}<div class="pm-price-ax"><span>£${mn.toFixed(1)}</span><span>£${mx.toFixed(1)}</span></div></div>
+      ${tr ? `<div class="pm-stat-l" style="margin-top:8px">Transfer bersih 5 GW terakhir</div><div class="pm-tr">${tr}</div>` : ''}`;
   },
 
   // ── Foto dengan rantai fallback ──
@@ -2435,7 +2537,7 @@ const PlayerModal = {
           <div class="pm-fullname dim">${full}</div>
           <div class="pm-chips">
             ${H.posPill(pos)} ${H.teamTag(team?.short_name)}
-            <span class="dim" style="font-size:12px">${H.esc(team?.name || '')}</span>
+            <span class="dim tm-link" style="font-size:12px" ${team ? `data-team="${H.esc(team.short_name)}"` : ''}>${H.esc(team?.name || '')}</span>
           </div>
           <div class="pm-price">£${((el.now_cost || 0) / 10).toFixed(1)}${ccH}
             <span class="dim" style="font-size:12px;margin-left:8px">TSB ${H.pct(el.selected_by_percent)}</span></div>
@@ -2448,11 +2550,15 @@ const PlayerModal = {
       ${model}
       <div class="pm-sec-title">Form (8 GW terakhir)</div>
       <div id="pm-form">${H.loader('Memuat riwayat…')}</div>
+      <div class="pm-sec-title">Harga &amp; Transfer</div>
+      <div id="pm-price" class="dim" style="font-size:12px">Memuat…</div>
       <div class="pm-sec-title">Jadwal</div>
       ${this._fixturesHtml(el)}
       ${this._leagueHtml(el)}
       <div class="pm-actions">
         <button class="btn btn-secondary" type="button" onclick="PlayerModal.toTransferSim(${el.id})">🔄 Coba di Transfer Sim</button>
+        <button class="btn btn-secondary" type="button" onclick="PlayerModal.compare(${el.id})">⚖ Bandingkan</button>
+        <button class="btn btn-secondary" type="button" onclick="Modal.copyLink(this,'#player/${el.id}')">🔗 Salin link</button>
       </div>`;
   },
 
@@ -2595,12 +2701,320 @@ const PlayerModal = {
       <div class="dim" style="font-size:10px;margin-top:4px">Sumber: ${srcTxt}</div>`;
   },
 
+  // ── Bandingkan 2 pemain ──
+  _norm: s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+
+  _nextFxChips(el, n = 3) {
+    const fx = Store.fixtures;
+    if (!Array.isArray(fx) || !fx.length) return '–';
+    const evs = Store.bootstrap?.events || [];
+    const nextGW = evs.find(e => e.is_next)?.id ?? ((Store.currentGW || 0) + 1);
+    const out = [];
+    for (let gw = nextGW; gw < nextGW + n && gw <= 38; gw++) {
+      const list = fx.filter(f => f.event === gw && (f.team_h === el.team || f.team_a === el.team));
+      if (!list.length) { out.push('<span class="pm-fx pm-fx-blank">–</span>'); continue; }
+      list.forEach(f => {
+        const home = f.team_h === el.team;
+        const d = (home ? f.team_h_difficulty : f.team_a_difficulty) || 3;
+        out.push(`<span class="pm-fx fdx-${d}">${H.esc(this._short(home ? f.team_a : f.team_h))}<small>${home ? 'H' : 'A'}</small></span>`);
+      });
+    }
+    return `<div class="cmp-fx">${out.join('')}</div>`;
+  },
+
+  _cmpItem(a, e) {
+    const t = this._short(e.team);
+    return `<div class="cmp-item" onclick="PlayerModal.compareWith(${a},${e.id})">
+      <span>${H.posPill(this.POS[e.element_type])} <b>${H.esc(e.web_name)}</b> <span class="dim">${H.esc(t)}</span></span>
+      <span class="mono dim">£${(e.now_cost / 10).toFixed(1)} · ${e.total_points}p</span></div>`;
+  },
+
+  _cmpList(a, q) {
+    const els = Store.bootstrap?.elements || [];
+    const qq = this._norm(q).trim();
+    if (!qq) return '<div class="dim" style="font-size:12px">Ketik nama pemain untuk mencari.</div>';
+    const res = els.filter(e => e.id !== a && e.status !== 'u' &&
+      this._norm(`${e.web_name} ${e.first_name} ${e.second_name}`).includes(qq))
+      .sort((x, y) => y.total_points - x.total_points).slice(0, 8);
+    return res.length ? res.map(e => this._cmpItem(a, e)).join('') : '<div class="dim" style="font-size:12px">Tidak ditemukan.</div>';
+  },
+
+  _cmpSearch(a, v) {
+    const box = document.getElementById('cmp-list');
+    if (box) box.innerHTML = this._cmpList(a, v);
+  },
+
+  compare(a) {
+    a = +a;
+    const el = this._el(a);
+    if (!el) return;
+    this._cur = null;
+    Modal.open(this._cmpPickerHtml(el), '#player/' + a);
+    const inp = document.getElementById('cmp-q');
+    if (inp) { try { inp.focus({ preventScroll: true }); } catch {} }
+  },
+
+  _cmpPickerHtml(el) {
+    const els = Store.bootstrap?.elements || [];
+    const picks = Store.myPicks?.picks || [];
+    const mine = picks.map(p => els.find(e => e.id === p.element))
+      .filter(e => e && e.id !== el.id && e.element_type === el.element_type);
+    const chips = mine.length
+      ? `<div class="pm-sec-title">Dari skuad saya (${this.POS[el.element_type]})</div>
+         <div class="cmp-chips">${mine.map(e => `<button type="button" class="cmp-chip" onclick="PlayerModal.compareWith(${el.id},${e.id})">${H.esc(e.web_name)}</button>`).join('')}</div>` : '';
+    return `<div class="pm-sec-title" style="margin-top:0">Bandingkan ${H.esc(el.web_name)} dengan…</div>
+      <input id="cmp-q" class="cmp-input" type="search" placeholder="Cari nama pemain…" autocomplete="off"
+        oninput="PlayerModal._cmpSearch(${el.id},this.value)">
+      <div id="cmp-list" class="cmp-list">${this._cmpList(el.id, '')}</div>
+      ${chips}
+      <div class="pm-actions"><button class="btn btn-secondary" type="button" onclick="PlayerModal.open(${el.id})">← Kembali ke ${H.esc(el.web_name)}</button></div>`;
+  },
+
+  async compareWith(a, b) {
+    a = +a; b = +b;
+    const ea = this._el(a), eb = this._el(b);
+    if (!ea || !eb) return;
+    this._cur = null;
+    const tok = this._cmpTok = (this._cmpTok || 0) + 1;
+    Modal.open(this._cmpHtml(ea, eb), '#player/' + a);
+    const fill = async (id, boxId) => {
+      let d = null;
+      try { d = await this._history(id); } catch {}
+      if (this._cmpTok !== tok || !Modal.isOpen()) return;
+      const box = document.getElementById(boxId);
+      if (box) box.innerHTML = this._lastPtsHtml(d);
+    };
+    await Promise.all([fill(a, 'cmp-last-a'), fill(b, 'cmp-last-b')]);
+  },
+
+  _lastPtsHtml(data) {
+    if (!data?.rows?.length) return '–';
+    const by = new Map();
+    data.rows.forEach(r => by.set(r.round, (by.get(r.round) || 0) + (+r.total_points || 0)));
+    const last = [...by.entries()].sort((x, y) => x[0] - y[0]).slice(-5);
+    return `<div class="cmp-last">${last.map(([, p]) => `<span class="mono ${H.ptsClass(p)}">${p}</span>`).join('')}</div>`;
+  },
+
+  _cmpHtml(ea, eb) {
+    const sc = id => (Store.scoredPlayers || []).find(p => p.id === id) || (Store.players || []).find(p => p.id === id);
+    const n = v => +v || 0;
+    const fx = (v, d = 2) => H.numFmt(v, d);
+    const isDG = e => e.element_type <= 2;
+    const rows = [
+      { l: 'Harga', f: e => '£' + (e.now_cost / 10).toFixed(1) },
+      { l: 'TSB', f: e => H.pct(e.selected_by_percent) },
+      { l: 'Poin', v: e => n(e.total_points), d: 0, hi: 1 },
+      { l: 'PPG', v: e => n(e.points_per_game), d: 1, hi: 1 },
+      { l: 'Form', v: e => n(e.form), d: 1, hi: 1 },
+      { l: 'Menit', v: e => n(e.minutes), d: 0, hi: 1 },
+      { l: 'Gol', v: e => n(e.goals_scored), d: 0, hi: 1 },
+      { l: 'Assist', v: e => n(e.assists), d: 0, hi: 1 },
+      { l: 'CS', v: e => n(e.clean_sheets), d: 0, hi: 1 },
+      { l: 'Bonus', v: e => n(e.bonus), d: 0, hi: 1 },
+      { l: 'xG/90', v: e => n(e.expected_goals_per_90), hi: 1 },
+      { l: 'xA/90', v: e => n(e.expected_assists_per_90), hi: 1 },
+      { l: 'xGI/90', v: e => n(e.expected_goal_involvements_per_90), hi: 1 },
+      { l: 'DefCon/90', v: e => n(e.defensive_contribution_per_90), hi: 1 },
+      { l: 'xGC/90', v: e => n(e.expected_goals_conceded_per_90), lo: 1, only: isDG },
+      { l: 'GWScore', v: e => { const s = sc(e.id); return s ? n(s.GWScore) : null; }, hi: 1 },
+    ];
+    const cell = (r, e, other) => {
+      if (r.only && !r.only(e)) return '–';
+      if (r.f) return r.f(e);
+      const v = r.v(e);
+      if (v == null) return '–';
+      return fx(v, r.d ?? 2);
+    };
+    const trs = rows.map(r => {
+      let ca = '', cb = '';
+      if (r.v && (!r.only || (r.only(ea) && r.only(eb)))) {
+        const va = r.v(ea), vb = r.v(eb);
+        if (va != null && vb != null && Math.abs(va - vb) > 1e-9) {
+          const aWins = r.lo ? va < vb : va > vb;
+          if (aWins) ca = ' cmp-best'; else cb = ' cmp-best';
+        }
+      }
+      return `<tr><td class="mono${ca}">${cell(r, ea)}</td><td class="cmp-l">${r.l}</td><td class="mono${cb}">${cell(r, eb)}</td></tr>`;
+    }).join('');
+    const head = e => {
+      const t = this._team(e.team);
+      return `<div class="cmp-ph">${this._photoHtml(e, t)}</div>
+        <div class="cmp-nm"><span class="pl-link" data-pid="${e.id}">${H.esc(e.web_name)}</span></div>
+        <div>${H.posPill(this.POS[e.element_type])} ${H.teamTag(t?.short_name)}</div>`;
+    };
+    return `<div class="pm-sec-title" style="margin-top:0">Perbandingan</div>
+      <table class="cmp-table">
+        <thead><tr><th>${head(ea)}</th><th></th><th>${head(eb)}</th></tr></thead>
+        <tbody>${trs}
+          <tr><td>${this._nextFxChips(ea)}</td><td class="cmp-l">3 laga</td><td>${this._nextFxChips(eb)}</td></tr>
+          <tr><td id="cmp-last-a"><span class="dim">…</span></td><td class="cmp-l">5 GW</td><td id="cmp-last-b"><span class="dim">…</span></td></tr>
+        </tbody></table>
+      <div class="pm-actions">
+        <button class="btn btn-secondary" type="button" onclick="PlayerModal.compare(${ea.id})">↔ Ganti pemain B</button>
+        <button class="btn btn-secondary" type="button" onclick="PlayerModal.open(${ea.id})">← Kembali ke ${H.esc(ea.web_name)}</button>
+      </div>`;
+  },
+
   toTransferSim(id) {
     Modal.close();
     Store.subtab['other'] = 'transfersim';
     Nav.goTab('other');
   },
 };
+// ═══════════════════════════════════════════════════════
+// 6c. TEAM MODAL
+// ═══════════════════════════════════════════════════════
+const TeamModal = {
+  POS: ['', 'GK', 'DEF', 'MID', 'FWD'],
+
+  _find(k) {
+    const ts = Store.bootstrap?.teams || [];
+    return typeof k === 'number' || /^\d+$/.test(String(k))
+      ? ts.find(t => t.id === +k) || null
+      : ts.find(t => t.short_name === String(k).toUpperCase()) || null;
+  },
+
+  open(k) {
+    const team = this._find(k);
+    if (!team) { Modal.open(H.info('Data tim belum dimuat.')); return; }
+    PlayerModal._cur = null;
+    Modal.open(this._html(team), '#team/' + team.short_name);
+  },
+
+  _badgeErr(img) {
+    if (!img.dataset.fb) { img.dataset.fb = '1'; img.src = img.dataset.alt; return; }
+    img.style.display = 'none';
+    const fb = img.nextElementSibling;
+    if (fb) fb.style.display = 'flex';
+  },
+
+  _badgeHtml(team) {
+    const s = H.esc(team.short_name);
+    return `<div class="pm-photo tm-badge">
+      <img src="https://resources.premierleague.com/premierleague25/badges-alt/${team.code}.svg"
+        data-alt="https://resources.premierleague.com/premierleague/badges/70/t${team.code}.png"
+        alt="" referrerpolicy="no-referrer" onerror="TeamModal._badgeErr(this)">
+      <div class="p-shirt sh-${s}" style="display:none">${s}</div>
+    </div>`;
+  },
+
+  _res: r => `<span class="tm-res tm-${r.toLowerCase()}">${r}</span>`,
+
+  _html(team) {
+    const bs = Store.bootstrap, fixtures = Store.fixtures || [];
+    const short = H.esc(team.short_name);
+    const tm = id => bs.teams.find(t => t.id === id);
+
+    // Klasemen
+    let table = [];
+    try { table = Process.eplFromFixtures(bs, fixtures); } catch {}
+    const idx = table.findIndex(r => r.id === team.id);
+    const row = idx >= 0 ? table[idx] : null;
+    const formChips = row && row.form ? row.form.split('').map(this._res).join('') : '<span class="dim">–</span>';
+    const stat = row
+      ? `<div class="tm-stats">
+          <div class="pm-stat"><div class="pm-stat-v">${idx + 1}</div><div class="pm-stat-l">Posisi</div></div>
+          <div class="pm-stat"><div class="pm-stat-v">${row.pts}</div><div class="pm-stat-l">Poin</div></div>
+          <div class="pm-stat"><div class="pm-stat-v">${row.w}-${row.d}-${row.l}</div><div class="pm-stat-l">W-D-L</div></div>
+          <div class="pm-stat"><div class="pm-stat-v">${row.gf}-${row.ga}</div><div class="pm-stat-l">GF-GA (${row.gd > 0 ? '+' : ''}${row.gd})</div></div>
+        </div>` : '';
+
+    // Jadwal 6 GW ke depan + FDR model aplikasi
+    let fc = null;
+    try { fc = Process.fdrCalc(bs, fixtures); } catch {}
+    const evs = bs.events || [];
+    const nextGW = evs.find(e => e.is_next)?.id ?? ((Store.currentGW || 0) + 1);
+    const cols = [];
+    for (let gw = nextGW; gw < nextGW + 6 && gw <= 38; gw++) {
+      const list = fixtures.filter(f => f.event === gw && (f.team_h === team.id || f.team_a === team.id));
+      let inner;
+      if (!list.length) inner = '<span class="pm-fx pm-fx-blank">–</span>';
+      else inner = list.map(f => {
+        const home = f.team_h === team.id;
+        const opp = tm(home ? f.team_a : f.team_h);
+        const d = (home ? f.team_h_difficulty : f.team_a_difficulty) || 3;
+        let sub = '';
+        if (fc && opp) {
+          const a = fc.fdrAtk(opp, home, 1), df = fc.fdrDef(opp, home, 1);
+          sub = `<span class="tm-fdr ${H.fdrClass(a)}" title="Serang">${a.toFixed(1)}</span><span class="tm-fdr ${H.fdrClass(df)}" title="Bertahan">${df.toFixed(1)}</span>`;
+        }
+        return `<div class="tm-fx"><span class="pm-fx fdx-${d} tm-link" ${opp ? `data-team="${H.esc(opp.short_name)}"` : ''}>${H.esc(opp?.short_name || '?')} <small>${home ? 'H' : 'A'}</small></span>${sub}</div>`;
+      }).join('');
+      cols.push(`<div class="pm-fx-col"><div class="pm-fx-gw">GW${gw}</div>${inner}</div>`);
+    }
+    const fxHtml = `<div class="tm-fx-wrap">
+        <div class="pm-fixtures">${cols.join('')}</div></div>
+      <div class="dim" style="font-size:10px;margin-top:4px">Chip warna = FDR resmi FPL · dua angka kecil = FDR model aplikasi (atas: Serang, bawah: Bertahan)</div>`;
+
+    // Hasil 5 terakhir
+    const done = fixtures.filter(f => f.finished && f.team_h_score != null && (f.team_h === team.id || f.team_a === team.id))
+      .sort((a, b) => (a.event - b.event) || String(a.kickoff_time || '').localeCompare(String(b.kickoff_time || ''))).slice(-5).reverse();
+    const resHtml = done.length ? `<div class="pm-table-wrap"><table class="pm-table"><tbody>${done.map(f => {
+      const home = f.team_h === team.id;
+      const my = home ? f.team_h_score : f.team_a_score, op = home ? f.team_a_score : f.team_h_score;
+      const r = my > op ? 'W' : my < op ? 'L' : 'D';
+      const o = tm(home ? f.team_a : f.team_h);
+      return `<tr><td class="c dim">GW${f.event}</td><td>${this._res(r)}</td>
+        <td><span class="tm-link" ${o ? `data-team="${H.esc(o.short_name)}"` : ''}>${H.esc(o?.name || '?')}</span> <span class="dim">${home ? 'H' : 'A'}</span></td>
+        <td class="mono r"><b>${my}-${op}</b></td></tr>`;
+    }).join('')}</tbody></table></div>` : '<div class="dim" style="font-size:12px">Belum ada laga selesai.</div>';
+
+    // Pemain kunci
+    const mine = (bs.elements || []).filter(e => e.team === team.id && e.status !== 'u');
+    const key = mine.slice().sort((a, b) => b.total_points - a.total_points).slice(0, 6);
+    const keyHtml = key.length ? `<div class="pm-table-wrap"><table class="pm-table">
+      <thead><tr><th>Pemain</th><th class="c">Pos</th><th class="r">£</th><th class="r">Poin</th><th class="r">Form</th><th class="r">xGI/90</th><th class="r">TSB</th></tr></thead>
+      <tbody>${key.map(e => `<tr>
+        <td><span class="pl-link" data-pid="${e.id}">${H.esc(e.web_name)}</span></td>
+        <td class="c">${H.posPill(this.POS[e.element_type])}</td>
+        <td class="mono r">${(e.now_cost / 10).toFixed(1)}</td>
+        <td class="mono r"><b>${e.total_points}</b></td>
+        <td class="mono r">${H.numFmt(e.form, 1)}</td>
+        <td class="mono r">${H.numFmt(e.expected_goal_involvements_per_90)}</td>
+        <td class="mono r">${H.pct(e.selected_by_percent)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="dim" style="font-size:12px">Tidak ada data pemain.</div>';
+
+    // Skuad saya
+    let squad = '';
+    const picks = Store.myPicks?.picks;
+    if (picks && picks.length) {
+      const mp = picks.map(p => mine.find(e => e.id === p.element) || (bs.elements || []).find(e => e.id === p.element && e.team === team.id)).filter(Boolean);
+      const left = Math.max(0, 3 - mp.length);
+      squad = `<div class="pm-sec-title">Skuad Saya</div>
+        <div class="pm-league">${mp.length
+          ? mp.map(e => `<span class="pl-link" data-pid="${e.id}">${H.esc(e.web_name)}</span> ${H.posPill(this.POS[e.element_type])}`).join(' &nbsp; ')
+          : '<span class="dim">Belum ada pemain dari tim ini.</span>'}
+          <div style="margin-top:6px">Sisa kuota: <b>${left}/3</b></div></div>`;
+    }
+
+    return `
+      <div class="pm-head">
+        ${this._badgeHtml(team)}
+        <div class="pm-info">
+          <div class="pm-name">${H.esc(team.name)}</div>
+          <div class="pm-fullname dim">${short}</div>
+          <div class="tm-form">${formChips}</div>
+        </div>
+      </div>
+      ${stat}
+      <div class="pm-sec-title">Jadwal 6 GW ke Depan</div>
+      ${fxHtml}
+      <div class="pm-sec-title">Hasil 5 Terakhir</div>
+      ${resHtml}
+      <div class="pm-sec-title">Pemain Kunci</div>
+      ${keyHtml}
+      ${squad}
+      <div class="pm-actions">
+        <button class="btn btn-secondary" type="button" onclick="TeamModal.toFdr()">🔍 Lihat di FDR</button>
+        <button class="btn btn-secondary" type="button" onclick="Modal.copyLink(this,'#team/${short}')">🔗 Salin link</button>
+      </div>`;
+  },
+
+  toFdr() {
+    Modal.close();
+    Nav.goTab('fdr');
+  },
+};
+
 Modal.init();
 
 // ═══════════════════════════════════════════════════════
@@ -8869,6 +9283,7 @@ const App = {
     // Render immediately
     Nav.goTab(Nav.current);
     UI.buildGWSelect();
+    if (!this._hashDone) { this._hashDone = true; Modal.handleHash(true); }
     UI.startDeadlineTimer();
     UI.startLivePolling();
     if (Store.dataSource === 'github') UI.syncGwStatusLive();
