@@ -2187,6 +2187,26 @@ const H = {
       ? `<span class="team-tag tm-link" data-team="${H.esc(t)}">${H.esc(t)}</span>`
       : `<span class="team-tag">${t||'?'}</span>`;
   },
+  // Foto pemain untuk chip di Pitch: foto PL → foto PL lama → jersey → kotak warna tim.
+  pitchPhoto(p, badge = '') {
+    const el = Store.bootstrap?.elements?.find(e => e.id === p.id);
+    const code = p.TeamCode || Store.players?.find(sp => sp.id === p.id)?.TeamCode || 0;
+    const isGK = p.Position === 'GK';
+    const shirt = code ? `https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_${code}${isGK ? '_1' : ''}-110.webp` : '';
+    const urls = [];
+    if (el?.code) urls.push(
+      `https://resources.premierleague.com/premierleague25/photos/players/110x140/${el.code}.png`,
+      `https://resources.premierleague.com/premierleague/photos/players/110x140/p${el.code}.png`);
+    if (shirt) urls.push(shirt);
+    const first = urls.shift() || '';
+    const isShirt = first.includes('/shirts/');
+    const team = H.esc(p.Team || 'default');
+    return `<div class="pc-photo${isShirt ? ' is-shirt' : ''}">
+      ${first ? `<img src="${first}" data-fb="${urls.join('|')}" alt="" loading="lazy" referrerpolicy="no-referrer"${isShirt ? ' class="pm-img-shirt"' : ''} onerror="PlayerModal._imgErr(this)">` : ''}
+      <div class="p-shirt sh-${team}" style="${first ? 'display:none' : ''}">${team}</div>
+      ${badge}
+    </div>`;
+  },
   posPill:  p => `<span class="pos-pill pos-${p}">${p}</span>`,
   numFmt:   (v,d=2) => v==null||v===''?'–':(+v).toFixed(d),
   pct:      v => v==null?'–':`${(+v).toFixed(1)}%`,
@@ -2447,6 +2467,7 @@ const PlayerModal = {
       const next = list.shift();
       img.dataset.fb = list.join('|');
       img.classList.toggle('pm-img-shirt', next.includes('/shirts/'));
+      img.parentElement?.classList.toggle('is-shirt', next.includes('/shirts/'));
       img.src = next;
       return;
     }
@@ -3959,13 +3980,8 @@ const Render = {
 
   _pitch(f) {
     const hasLive = f.hasLive;
-    const shirtUrl = (p) => {
-      if (!p?.TeamCode) return '';
-      const isGK = p.Position === 'GK';
-      return `https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_${p.TeamCode}${isGK?'_1':''}-110.webp`;
-    };
     const chip=(p,ex='')=>{
-      if(!p) return `<div class="player-chip empty"><div class="p-shirt-img-wrap"><div class="p-shirt sh-default"></div></div></div>`;
+      if(!p) return `<div class="player-chip empty"><div class="pc-photo"><div class="p-shirt sh-default"></div></div></div>`;
       const d=p.doubt?' doubt':'';
       const isCap = f.cap && p.id===f.cap.id;
       const isVC  = f.vc && p.id===f.vc.id;
@@ -3976,15 +3992,12 @@ const Render = {
       const tip = `${p.Player} (${p.Team})\n${p.Position} · £${p.Price.toFixed(1)}\nGWScore: ${p.GWScore.toFixed(2)}\nFDR: ${H.numFmt(p.FDR_next,1)} · ${p.isHome?'Home':'Away'} vs ${p.opponent||'?'}\nPPG: ${H.numFmt(p.PPG,1)} · xGI: ${H.numFmt(p.xGI,2)}${p.isBlank?' · ⛔ BLANK':''}${p.isDGW?' · 2️⃣ DGW':''}`;
       const oppLabel = p.isBlank ? '<span class="p-opp-blank">⛔</span>'
         : `<span class="p-opp-vs">${p.opponent||'?'}</span><span class="p-opp-ha">(${p.isHome?'H':'A'})</span>`;
-      return `<div class="player-chip" data-pid="${p.id}" title="${tip}">
-        <div class="p-shirt-img-wrap">
-          <img class="p-shirt-img" src="${shirtUrl(p)}" alt="${p.Team}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
-          <div class="p-shirt sh-${p.Team||'default'}" style="display:none">${p.Team||'?'}</div>
-          ${capBadge}
+      return `<div class="player-chip${isCap?' is-cap':isVC?' is-vc':''}${d}" data-pid="${p.id}" title="${tip}">
+        ${H.pitchPhoto(p, capBadge)}
+        <div class="pc-plate">
+          <div class="p-chip-name">${p.Player.split(' ').slice(-1)[0]}</div>
+          <div class="pc-meta"><span class="p-chip-score${d}">${p.GWScore.toFixed(1)}</span><span class="p-chip-fixture">${oppLabel}</span></div>
         </div>
-        <div class="p-chip-name">${p.Player.split(' ').slice(-1)[0]}${isCap?' ★':isVC?' ☆':''}</div>
-        <div class="p-chip-score${d}">${p.GWScore.toFixed(1)}</div>
-        <div class="p-chip-fixture"><span class="p-chip-team">${p.Team}</span> ${oppLabel}</div>
         ${ptsHtml}
       </div>`;
     };
@@ -6464,13 +6477,6 @@ const Render = {
     const recCap = capCandidates[0];
     const recCapScored = recCap ? Store.scoredPlayers.find(sp => sp.id === recCap.id) : null;
 
-    // Shirt URL helper
-    const shirtUrl = (p) => {
-      const code = p.TeamCode || Store.players.find(sp => sp.id === p.id)?.TeamCode || 0;
-      if (!code) return '';
-      return `https://fantasy.premierleague.com/dist/img/shirts/standard/shirt_${code}${p.Position==='GK'?'_1':''}-110.webp`;
-    };
-
     const chip = (p) => {
       if (!p) return '';
       const sc = p.ScoutScore || p.GWScore || 0;
@@ -6488,15 +6494,13 @@ const Render = {
       const ptsHtml = hasLive && p.livePoints != null
         ? `<div class="p-chip-pts ${H.ptsClass(displayPts)}">${displayPts}${isCap?' (×2)':''}</div>`
         : '';
-      return `<div class="player-chip" data-pid="${p.id}" title="${tip}">
-        <div class="p-shirt-img-wrap">
-          <img class="p-shirt-img" src="${shirtUrl(p)}" alt="${p.Team}" onerror="this.style.display='none';this.nextElementSibling.style.display='flex'">
-          <div class="p-shirt sh-${p.Team||'default'}" style="display:none">${p.Team||'?'}</div>
-          ${capBadge}
+      return `<div class="player-chip${isCap?' is-cap':isVC?' is-vc':''}${p.status==='d'?' doubt':''}" data-pid="${p.id}" title="${tip}">
+        ${H.pitchPhoto(p, capBadge)}
+        <div class="pc-plate">
+          <div class="p-chip-name">${p.Player.split(' ').slice(-1)[0]}</div>
+          <div class="pc-meta"><span class="p-chip-score">${sc.toFixed(1)}</span><span class="p-chip-fixture">${oppLabel}</span></div>
         </div>
-        <div class="p-chip-name">${p.Player.split(' ').slice(-1)[0]}${isCap?' ★':isVC?' ☆':''}</div>
-        ${ptsHtml || `<div class="p-chip-score">${sc.toFixed(1)}</div>`}
-        <div class="p-chip-fixture"><span class="p-chip-team">${p.Team}</span> ${oppLabel}</div>
+        ${ptsHtml}
       </div>`;
     };
 
@@ -6583,7 +6587,7 @@ const Render = {
               <div class="pitch-row" style="flex:1.4">${mid.map(p=>chip(p)).join('')}</div>
               <div class="pitch-row" style="flex:1.4">${def.map(p=>chip(p)).join('')}</div>
               <div class="pitch-row" style="flex:1">${gk.map(p=>chip(p)).join('')}</div>
-              <div class="pitch-row" style="flex:.6;background:rgba(0,0,0,.15);font-size:9px;color:var(--text3)">${benchChips}</div>
+              <div class="pitch-row pitch-bench">${benchChips}</div>
             </div>
           </div>
         </div>

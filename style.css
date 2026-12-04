@@ -2333,3 +2333,91 @@ body.pm-lock { overflow: hidden; }
   .cmp-table { font-size: 11px; }
   .tm-badge { width: 76px; height: 76px; }
 }
+
+/* ── Pitch: kartu foto pemain (foto PL → jersey → kotak warna tim) ── */
+.pitch::before {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: repeating-linear-gradient(180deg, rgba(255,255,255,.035) 0 8.33%, transparent 8.33% 16.66%);
+}
+.pitch::after {
+  content: ''; position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at 50% 45%, transparent 55%, rgba(0,0,0,.35) 100%);
+}
+.pitch-lines { opacity: .2; z-index: 1; }
+.pitch-inner { z-index: 2; }
+.pitch-row { gap: 4px; }
+
+.player-chip { position: relative; gap: 0; width: 72px; transition: transform .15s ease; }
+.player-chip[data-pid]:hover { transform: translateY(-3px); }
+.pc-photo {
+  position: relative; width: 58px; height: 66px;
+  display: flex; align-items: flex-end; justify-content: center;
+  border-radius: 10px 10px 0 0; overflow: visible;
+  background: radial-gradient(circle at 50% 30%, rgba(255,255,255,.28), rgba(255,255,255,.06) 70%);
+  border: 1px solid rgba(255,255,255,.18); border-bottom: none;
+}
+.pc-photo img {
+  width: 100%; height: 100%; object-fit: cover; object-position: center top;
+  border-radius: 10px 10px 0 0;
+  filter: drop-shadow(0 2px 3px rgba(0,0,0,.45));
+}
+.pc-photo.is-shirt { background: radial-gradient(circle at 50% 40%, rgba(255,255,255,.14), transparent 70%); border-color: transparent; }
+.pc-photo.is-shirt img, .pc-photo img.pm-img-shirt {
+  width: 48px; height: auto; object-fit: contain; align-self: center; border-radius: 0;
+  filter: drop-shadow(0 3px 5px rgba(0,0,0,.6));
+}
+.pc-photo .p-shirt { width: 42px; height: 42px; align-self: center; font-size: 10px; }
+.pc-photo .p-cap-badge { top: -6px; right: -7px; }
+.player-chip.empty .pc-photo { opacity: .35; }
+
+.pc-plate {
+  width: 72px; border-radius: 6px; overflow: hidden;
+  background: rgba(6,12,22,.88); border: 1px solid rgba(255,255,255,.12);
+  box-shadow: 0 3px 8px rgba(0,0,0,.45);
+  text-align: center;
+}
+.pc-plate .p-chip-name {
+  max-width: none; padding: 2px 4px; font-size: 10px; color: #fff;
+  background: linear-gradient(180deg, rgba(255,255,255,.12), rgba(255,255,255,.04));
+}
+.pc-meta {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  padding: 1px 3px 2px; background: rgba(0,0,0,.35);
+}
+.pc-meta .p-chip-score { font-size: 9px; }
+.pc-meta .p-chip-fixture { font-size: 8px; }
+.pc-meta .p-opp-vs { margin-left: 0; }
+
+.player-chip.is-cap .pc-photo { border-color: var(--gold); box-shadow: 0 0 10px rgba(255,215,64,.35); }
+.player-chip.is-cap .pc-plate { border-color: var(--gold); }
+.player-chip.is-vc .pc-plate { border-color: var(--blue); }
+.player-chip.doubt .pc-plate { border-color: var(--orange); }
+.player-chip .p-chip-pts {
+  position: absolute; top: -6px; left: -4px; z-index: 3;
+  min-width: 20px; padding: 1px 4px; border-radius: 8px;
+  background: rgba(6,12,22,.92); border: 1px solid rgba(255,255,255,.2);
+  font-size: 10px; text-align: center;
+}
+
+.pitch-row.pitch-bench {
+  flex: .95; margin: 0 6px 6px; border-radius: 8px;
+  background: rgba(0,0,0,.28); border: 1px dashed rgba(255,255,255,.15);
+}
+.pitch-bench .player-chip { opacity: .85; transform: scale(.82); }
+.pitch-bench .player-chip[data-pid]:hover { transform: scale(.82) translateY(-3px); }
+
+@media (max-width: 768px) {
+  .player-chip, .pc-plate { width: 54px; }
+  .pc-photo { width: 42px; height: 48px; }
+  .pc-photo.is-shirt img, .pc-photo img.pm-img-shirt { width: 34px; }
+  .pc-photo .p-shirt { width: 30px; height: 30px; font-size: 7px; }
+  .pc-plate .p-chip-name { font-size: 8px; padding: 1px 2px; }
+  .pc-meta { gap: 2px; }
+  .pc-meta .p-chip-score, .pc-meta .p-chip-fixture { font-size: 7px; }
+  .player-chip .p-chip-pts { font-size: 8px; min-width: 16px; }
+}
+@media (max-width: 420px) {
+  .player-chip, .pc-plate { width: 46px; }
+  .pc-photo { width: 36px; height: 42px; }
+  .pc-meta .p-chip-fixture { display: none; }
+}
