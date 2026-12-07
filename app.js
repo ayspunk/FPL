@@ -9739,8 +9739,6 @@ const App = {
 
     // ── Step 5: My Squad (background) ──
     if (CFG.myTeamId) this.loadMySquad(gw);
-    // Catat pemakaian ke D1 tiap aplikasi dibuka (dibatasi 1x per 6 jam di klien).
-    if (CFG.myTeamId) UserRegistry._track(CFG.myTeamId, CFG.myTeamName, '');
 
     // ── Step 7: Set & Forget data (background) ──
     this.loadSetForget();
@@ -10120,6 +10118,11 @@ const App = {
     }
 
     if (info) Store.myManagerInfo = info;
+
+    // Catat pemakaian ke D1 saat aplikasi dibuka, dengan nama manajer bila ada
+    // (dibatasi 1x per 6 jam di klien).
+    const pName = info ? `${info.player_first_name||''} ${info.player_last_name||''}`.trim() : '';
+    UserRegistry._track(tid, CFG.myTeamName || info?.name || '', pName);
 
     // History tim SENDIRI. Selama ini Store.managerHistory hanya diisi oleh
     // loader liga (50 manajer teratas), jadi kalau kamu tidak masuk top-50 liga
