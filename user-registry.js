@@ -54,7 +54,26 @@ const UserRegistry = {
   },
 
   // Dipanggil saat user menyimpan settings dengan team ID valid
+  // Catat ke D1 lewat worker (tanpa token, untuk semua pengguna). Maks. 1x per
+  // 6 jam per Team ID per browser supaya tidak membanjiri worker.
+  _track(entryId, teamName, playerName) {
+    try {
+      if (!entryId || !CFG.workerUrl) return;
+      const key = 'fpl_track_' + entryId;
+      if (Date.now() - (+localStorage.getItem(key) || 0) < 6 * 3600e3) return;
+      localStorage.setItem(key, String(Date.now()));
+      // text/plain = simple request (tanpa preflight CORS); worker mem-parse JSON-nya.
+      fetch(CFG.workerUrl.replace(/\/$/, '') + '/track', {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain' },
+        body: JSON.stringify({ entryId: +entryId, teamName: teamName || '', playerName: playerName || '' }),
+      }).then(r => { if (!r.ok) localStorage.removeItem(key); })
+        .catch(() => localStorage.removeItem(key));
+    } catch {}
+  },
+
   async register(entryId, teamName, playerName) {
+    this._track(entryId, teamName, playerName);
     if (!entryId || !this.isConfigured()) return;
     const result = await this._read();
     if (!result) return;

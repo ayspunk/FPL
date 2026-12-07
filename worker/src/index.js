@@ -9,6 +9,7 @@
  * Health:     GET https://<worker>/health
  * Update:     POST https://<worker>/refresh         → picu workflow fetch-fpl (ada jeda tunggu)
  *             GET  https://<worker>/refresh/status  → status run terakhir
+ * Pengguna:   POST https://<worker>/track   {entryId, teamName, playerName} → D1 (binding DB)
  *
  * Credit: ays
  */
@@ -125,6 +126,32 @@ async function latestRun(env, maxAgeMs = 5000) {
   return runMemo.run;
 }
 
+// ── Catat pengguna PWA ke D1 (tabel users) ──────────────────────────────
+// Dipanggil PWA saat Team ID pengguna diketahui (dibatasi klien 1x per 6 jam).
+// Lihat isinya: npx wrangler d1 execute fpl-users --remote --command "SELECT * FROM users ORDER BY last_seen DESC"
+async function onTrack(request, env, origin) {
+  if (!env.DB) return json({ ok: false, error: 'D1 belum di-bind' }, 500, origin);
+  let b;
+  // Klien mengirim text/plain (simple request, tanpa preflight); isinya tetap JSON.
+  try { b = JSON.parse(await request.text()); } catch { return json({ ok: false, error: 'JSON tidak valid' }, 400, origin); }
+  const id = Number(b?.entryId);
+  if (!Number.isInteger(id) || id <= 0 || id > 50_000_000) return json({ ok: false, error: 'entryId tidak valid' }, 400, origin);
+  const clip = (v, n) => (typeof v === 'string' ? v.trim().slice(0, n) : null) || null;
+  const now = new Date().toISOString();
+  await env.DB.prepare(
+    `INSERT INTO users (entry_id, team_name, player_name, first_seen, last_seen, visits, last_ua)
+     VALUES (?1, ?2, ?3, ?4, ?4, 1, ?5)
+     ON CONFLICT(entry_id) DO UPDATE SET
+       team_name   = COALESCE(excluded.team_name, team_name),
+       player_name = COALESCE(excluded.player_name, player_name),
+       -- kunjungan dihitung paling banyak 1x per 6 jam per Team ID (menahan inflasi dari skrip)
+       visits      = visits + (last_seen < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-6 hours')),
+       last_seen   = excluded.last_seen,
+       last_ua     = excluded.last_ua`
+  ).bind(id, clip(b.teamName, 80), clip(b.playerName, 80), now, clip(request.headers.get('User-Agent'), 200)).run();
+  return json({ ok: true }, 200, origin);
+}
+
 // ── Tombol "Update data" di PWA ────────────────────────────────────────
 // Jeda tunggu supaya tombol publik tidak bisa dipakai membanjiri Actions:
 // tolak bila ada run yang masih antre/berjalan atau run terakhir dibuat < 10 menit lalu.
@@ -195,8 +222,15 @@ export default {
       return json({ ok: true, ts: new Date().toISOString() }, 200, origin);
     }
 
-    // Endpoint update: origin wajib ada dan dikenal (bukan sekadar "boleh kosong"
-    // seperti proxy), supaya tidak bisa dipanggil sembarangan dari luar browser PWA.
+    // Endpoint /track dan /refresh: origin wajib ada dan dikenal (bukan sekadar
+    // "boleh kosong" seperti proxy). Bukan autentikasi; menahan pemakaian dari browser lain.
+    if (url.pathname === '/track') {
+      if (!origin || !ALLOWED_ORIGINS.includes(origin)) return json({ error: 'Origin not allowed' }, 403, origin);
+      if (request.method !== 'POST') return json({ error: 'Method not allowed' }, 405, origin);
+      try { return await onTrack(request, env, origin); }
+      catch (e) { console.log('[track] gagal:', e.message); return json({ ok: false, error: 'Gagal menyimpan' }, 500, origin); }
+    }
+
     if (url.pathname === '/refresh' || url.pathname === '/refresh/status') {
       if (!origin || !ALLOWED_ORIGINS.includes(origin)) {
         return json({ error: 'Origin not allowed' }, 403, origin);

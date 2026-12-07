@@ -9739,6 +9739,8 @@ const App = {
 
     // ── Step 5: My Squad (background) ──
     if (CFG.myTeamId) this.loadMySquad(gw);
+    // Catat pemakaian ke D1 tiap aplikasi dibuka (dibatasi 1x per 6 jam di klien).
+    if (CFG.myTeamId) UserRegistry._track(CFG.myTeamId, CFG.myTeamName, '');
 
     // ── Step 7: Set & Forget data (background) ──
     this.loadSetForget();
