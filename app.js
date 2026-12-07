@@ -7540,10 +7540,10 @@ const Charts = {
     const { gwLabels, series } = matrix;
     if (!gwLabels?.length) { wrap.innerHTML = H.info('Data ranking per GW belum tersedia.'); return; }
 
-    // Theme-aware colors
+    // Theme-aware colors (opts.dark: warna tema dark untuk gambar share)
     const cs = getComputedStyle(document.documentElement);
-    const textColor = cs.getPropertyValue('--text3').trim() || '#4a6a88';
-    const gridStroke = cs.getPropertyValue('--border').trim() || 'rgba(30,48,72,.4)';
+    const textColor = opts.dark ? '#4a6a88' : (cs.getPropertyValue('--text3').trim() || '#4a6a88');
+    const gridStroke = opts.dark ? '#1e3048' : (cs.getPropertyValue('--border').trim() || 'rgba(30,48,72,.4)');
 
     const N=series.length, GW=gwLabels.length;
     const PL=16, PR=280, PT=28, PB=20;
@@ -7815,7 +7815,7 @@ const UI = {
     const saved = el.getAttribute('style');
     Object.assign(el.style, { width: '640px', alignSelf: 'start', height: 'auto' });
     try {
-      return await this._captureDesktop(el, 640, { ...opts, fit: true });
+      return await this._captureDesktop(el, 640, { ...opts, fit: true, theme: 'dark' });
     } finally {
       if (saved != null) el.setAttribute('style', saved); else el.removeAttribute('style');
     }
@@ -7823,8 +7823,8 @@ const UI = {
 
   async _captureBumpFit(el, captureOpts = {}) {
     const matrix = Store.leagueMatrix;
-    if (!matrix?.series?.length) return this._captureDesktop(el, 1600, captureOpts);
-    Charts.buildBump(matrix, { compact: true });
+    if (!matrix?.series?.length) return this._captureDesktop(el, 1600, { ...captureOpts, theme: 'dark' });
+    Charts.buildBump(matrix, { compact: true, dark: true });
     const wrap = el.querySelector('#bump-chart-wrap');
     const svg = wrap?.querySelector('.bump-svg');
     const saved = [el, wrap].filter(Boolean).map(n => ({ n, style: n.getAttribute('style') }));
@@ -7849,7 +7849,7 @@ const UI = {
         if (note) note.style.setProperty('width', cropW + 'px', 'important');
       }
       el.style.setProperty('width', 'max-content', 'important');
-      return await this._captureDesktop(el, 0, { ...captureOpts, fit: true });
+      return await this._captureDesktop(el, 0, { ...captureOpts, fit: true, theme: 'dark' });
     } finally {
       saved.forEach(({ n, style }) => style ? n.setAttribute('style', style) : n.removeAttribute('style'));
       Charts.buildBump(matrix);
