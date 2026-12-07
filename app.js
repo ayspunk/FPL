@@ -7789,7 +7789,23 @@ const UI = {
   async _captureCard(el, opts = {}) {
     if (el.id === 'card-bumpchart') return this._captureBumpFit(el, opts);
     if (el.id === 'card-standings') return this._captureStandingsFit(el, opts);
+    if (el.id === 'card-highlights') return this._captureHighlightsFit(el, opts);
     return this._captureDesktop(el, 1600, opts);
+  },
+
+  // Manager Highlights: selalu tema gelap (tema tersimpan per perangkat, jadi HP
+  // bisa berbeda dari laptop). Di laptop lebar card dipakai apa adanya; di HP
+  // card tidak dipaksa 1600px + diputar, tapi dibuat 2 kolom selebar 760px.
+  async _captureHighlightsFit(el, opts = {}) {
+    const themed = { ...opts, theme: 'dark' };
+    if (window.innerWidth >= 700) return this._captureDesktop(el, 1600, themed);
+    const saved = el.getAttribute('style');
+    Object.assign(el.style, { width: '760px', maxWidth: 'none', height: 'auto' });
+    try {
+      return await this._captureDesktop(el, 760, { ...themed, fit: true });
+    } finally {
+      if (saved != null) el.setAttribute('style', saved); else el.removeAttribute('style');
+    }
   },
 
   // Standings: lebar ringkas & tinggi sesuai jumlah tim. Tanpa ini card ikut
@@ -7844,7 +7860,8 @@ const UI = {
   async _captureDesktop(el, minWidth = 1600, opts = {}) {
     const isMobile = !opts.fit && window.innerWidth < 700;
     const isPortrait = window.innerHeight > window.innerWidth;
-    const bgColor = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#080d14';
+    const bgColor = opts.theme === 'dark' ? '#080d14'
+      : (getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#080d14');
 
     // Always add capture-desktop class (fixes overflow/max-height on both mobile and desktop)
     document.body.classList.add('capture-desktop');
@@ -7882,6 +7899,7 @@ const UI = {
         ...(isMobile ? { width: minWidth, windowWidth: minWidth, scrollX: 0, scrollY: -window.scrollY } : {}),
         ...(opts.fit ? { windowWidth: Math.max(window.innerWidth, Math.ceil(el.getBoundingClientRect().width) + 32) } : {}),
         useCORS: true, allowTaint: true,
+        ...(opts.theme ? { onclone: doc => doc.documentElement.setAttribute('data-theme', opts.theme) } : {}),
       });
     } finally {
       // Restore all styles (also on failure, so the next capture starts from a clean state)
