@@ -2421,3 +2421,22 @@ body.pm-lock { overflow: hidden; }
   .pc-photo { width: 36px; height: 42px; }
   .pc-meta .p-chip-fixture { display: none; }
 }
+
+/* ── Manager (peserta liga) modal ── */
+.mm-rank {
+  flex: 0 0 auto; width: 76px; height: 76px; border-radius: 12px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: var(--bg3); border: 1px solid var(--border2);
+  font-size: 26px; font-weight: 800; font-family: 'JetBrains Mono', monospace; line-height: 1;
+}
+.mm-rank small { font-size: 9px; font-weight: 600; color: var(--text3); text-transform: uppercase; letter-spacing: .5px; margin-bottom: 4px; font-family: inherit; }
+.mm-rank.r1 { color: var(--gold); border-color: var(--gold); }
+.mm-rank.r2 { color: #90caf9; }
+.mm-rank.r3 { color: var(--purple); }
+.mm-chip {
+  font-size: 11px; padding: 2px 7px; border-radius: 10px;
+  background: var(--bg3); border: 1px solid var(--border); white-space: nowrap;
+}
+.mm-pitch { min-height: 0; height: 470px; flex: none; }
+.mm-pitch .pitch-row { padding: 2px 4px; }
+@media (max-width: 600px) { .mm-pitch { height: 420px; } .mm-rank { width: 64px; height: 64px; font-size: 22px; } }

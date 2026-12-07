@@ -2280,6 +2280,13 @@ const Modal = {
         }
         return;
       }
+      const mEl = t.closest('[data-entry]');
+      if (mEl && +mEl.dataset.entry) {
+        e.stopPropagation();
+        e.preventDefault();
+        ManagerModal.open(+mEl.dataset.entry);
+        return;
+      }
       const tEl = t.closest('[data-team]');
       if (tEl && tEl.dataset.team) {
         e.stopPropagation();
@@ -2332,10 +2339,11 @@ const Modal = {
   // Buka modal dari location.hash (#player/ID atau #team/SHORT).
   // initial=true (load halaman): hash dibersihkan dulu dari entri awal supaya Back menutup modal.
   handleHash(initial) {
-    const m = /^#(player|team)\/([A-Za-z0-9_-]+)$/.exec(location.hash || '');
+    const m = /^#(player|team|manager)\/([A-Za-z0-9_-]+)$/.exec(location.hash || '');
     if (!m || !Store.bootstrap) return;
     if (initial) { try { history.replaceState(history.state, '', location.pathname + location.search); } catch {} }
     if (m[1] === 'player') PlayerModal.open(+m[2]);
+    else if (m[1] === 'manager') ManagerModal.open(+m[2]);
     else TeamModal.open(m[2]);
   },
 
@@ -2379,6 +2387,8 @@ const Modal = {
     this._lastFocus = null;
     if (f && f.focus) { try { f.focus({ preventScroll: true }); } catch {} }
     PlayerModal._cur = null;
+    ManagerModal._cur = null;
+    ManagerModal._pending = null;
   },
 };
 
@@ -3033,6 +3043,222 @@ const TeamModal = {
   toFdr() {
     Modal.close();
     Nav.goTab('fdr');
+  },
+};
+
+// Popup tim peserta liga (manajer) — dibuka dari nama tim di tab League (data-entry).
+const ManagerModal = {
+  POS: ['', 'GK', 'DEF', 'MID', 'FWD'],
+  _cur: null,       // entryId yang sedang tampil
+  _pending: null,   // entryId dari hash #manager/ID sebelum data liga selesai dimuat
+
+  _hist(id) {
+    const h = Store.managerHistory[id] || Store.managerHistory[String(id)];
+    return { events: h?.current || (Array.isArray(h) ? h : []), chips: h?.chips || [] };
+  },
+
+  // Urutan liga sama dengan Rekap: total poin (history) → transfer non-WC/FH lebih sedikit.
+  _table() {
+    const base = Store.leagueData ? Process.processLeague(Store.leagueData) : (Store.leagueManagers || []);
+    const rows = base.map(e => {
+      const { events, chips } = this._hist(e.entryId);
+      const wcfh = new Set(chips.filter(c => /wildcard|freehit|free_hit/i.test(c.name || '')).map(c => +c.event));
+      const last = events.reduce((a, b) => (+b.event > +(a?.event || 0) ? b : a), null);
+      const trans = events.reduce((s, ev) => s + (wcfh.has(+ev.event) ? 0 : (+ev.event_transfers || 0)), 0);
+      return { ...e, total: last?.total_points != null ? +last.total_points : (e.total || 0), _trans: trans };
+    });
+    const hasHist = Object.keys(Store.managerHistory || {}).length > 0;
+    if (hasHist) rows.sort((a, b) => (b.total - a.total) || (a._trans - b._trans));
+    rows.forEach((r, i) => { r._pos = hasHist ? i + 1 : r.rank; });
+    return rows;
+  },
+
+  open(id) {
+    id = +id;
+    if (!id) return;
+    const table = this._table();
+    const me = table.find(r => +r.entryId === id);
+    PlayerModal._cur = null;
+    if (!me) {
+      this._pending = id;
+      this._cur = null;
+      Modal.open(H.info(Store.leagueData ? 'Manajer tidak ada di liga yang dipilih.' : 'Data liga sedang dimuat…'), '#manager/' + id);
+      return;
+    }
+    this._pending = null;
+    this._cur = id;
+    Modal.open(this._html(me, table), '#manager/' + id);
+  },
+
+  // Dipanggil setelah data liga (history/picks/transfer) masuk: perbarui isi bila sedang tampil.
+  refresh() {
+    if (!Modal.isOpen()) { this._pending = null; return; }
+    const id = this._pending || this._cur;
+    if (id && (location.hash === '#manager/' + id)) this.open(id);
+  },
+
+  _chipNm: n => H.chipEmoji(n) || n,
+
+  _pitch(pk) {
+    const bs = Store.bootstrap;
+    const live = {};
+    if (Store.liveEvent?.elements && (!Store.currentGW || pk.entry_history?.event === Store.currentGW))
+      Store.liveEvent.elements.forEach(e => { live[e.id] = e.stats?.total_points; });
+    const chip = (pick) => {
+      const el = bs.elements.find(e => e.id === pick.element);
+      if (!el) return '';
+      const team = bs.teams.find(t => t.id === el.team);
+      const p = { id: el.id, Position: this.POS[el.element_type], Team: team?.short_name || '', TeamCode: team?.code || 0 };
+      const badge = pick.is_captain ? '<div class="p-cap-badge cap-badge">C</div>' : pick.is_vice_captain ? '<div class="p-cap-badge vc-badge">V</div>' : '';
+      const raw = live[el.id];
+      const mult = pick.multiplier || 0;
+      const pts = raw == null ? null : (mult ? raw * mult : raw);
+      const ptsHtml = pts == null ? '' : `<div class="p-chip-pts ${H.ptsClass(pts)}">${pts}</div>`;
+      const d = el.status && el.status !== 'a' ? ' doubt' : '';
+      return `<div class="player-chip${pick.is_captain ? ' is-cap' : pick.is_vice_captain ? ' is-vc' : ''}${d}" data-pid="${el.id}" title="${H.esc(el.web_name)} (${H.esc(p.Team)}) · £${(el.now_cost / 10).toFixed(1)}">
+        ${H.pitchPhoto(p, badge)}
+        <div class="pc-plate">
+          <div class="p-chip-name">${H.esc(el.web_name)}</div>
+          <div class="pc-meta"><span class="p-chip-fixture">${H.esc(p.Team)} · £${(el.now_cost / 10).toFixed(1)}</span></div>
+        </div>
+        ${ptsHtml}
+      </div>`;
+    };
+    const picks = pk.picks.slice().sort((a, b) => a.position - b.position);
+    const xi = picks.filter(p => p.position <= 11), bench = picks.filter(p => p.position > 11);
+    const row = t => xi.filter(p => p.element_type === t).map(chip).join('');
+    return `<div class="pitch mm-pitch">
+        <div class="pitch-inner">
+          <div class="pitch-row">${row(4)}</div>
+          <div class="pitch-row">${row(3)}</div>
+          <div class="pitch-row">${row(2)}</div>
+          <div class="pitch-row">${row(1)}</div>
+          <div class="pitch-row pitch-bench">${bench.map(chip).join('')}</div>
+        </div>
+      </div>`;
+  },
+
+  _html(m, table) {
+    const bs = Store.bootstrap;
+    const id = +m.entryId;
+    const { events, chips } = this._hist(id);
+    const evs = events.slice().sort((a, b) => a.event - b.event);
+    const last = evs[evs.length - 1];
+    const leader = table[0];
+    const gap = leader && +leader.entryId !== id ? m.total - leader.total : null;
+    const isMe = CFG.myTeamName && m.entryName.toLowerCase().includes(CFG.myTeamName.toLowerCase());
+
+    // Rata-rata poin liga per GW (untuk kolom "vs Liga")
+    const avg = {};
+    table.forEach(r => this._hist(r.entryId).events.forEach(ev => {
+      const k = +ev.event; (avg[k] = avg[k] || []).push((+ev.points || 0) - (+ev.event_transfers_cost || 0));
+    }));
+    const avgOf = gw => avg[gw]?.length ? avg[gw].reduce((s, v) => s + v, 0) / avg[gw].length : null;
+
+    const hits = evs.reduce((s, ev) => s + (+ev.event_transfers_cost || 0), 0);
+    const benchPts = evs.reduce((s, ev) => s + (+ev.points_on_bench || 0), 0);
+    const best = evs.length ? evs.reduce((a, b) => (+b.points > +a.points ? b : a)) : null;
+
+    const stat = (v, l, s = '') => `<div class="pm-stat"><div class="pm-stat-v">${v}</div><div class="pm-stat-l">${l}</div>${s ? `<div class="pm-stat-s">${s}</div>` : ''}</div>`;
+    const stats = `<div class="pm-stats">
+        ${stat('#' + m._pos, 'Posisi Liga', `dari ${table.length}`)}
+        ${stat(m.total, 'Total Poin', gap != null ? `${gap} dari #1` : 'pemimpin')}
+        ${stat(m.eventTotal ?? last?.points ?? '–', 'Poin GW', last ? 'GW' + last.event : '')}
+        ${stat(last?.overall_rank ? (+last.overall_rank).toLocaleString('id-ID') : '–', 'Overall Rank')}
+        ${stat(last?.value ? '£' + (last.value / 10).toFixed(1) : '–', 'Nilai Tim', last?.bank != null ? `bank £${(last.bank / 10).toFixed(1)}` : '')}
+        ${stat(m._trans ?? '–', 'Transfer', hits ? `hit −${hits}` : 'tanpa hit')}
+        ${stat(benchPts, 'Poin Bangku', 'total musim')}
+        ${stat(best ? best.points : '–', 'GW Terbaik', best ? 'GW' + best.event : '')}
+      </div>`;
+
+    // Chip
+    const chipHtml = chips.length
+      ? chips.slice().sort((a, b) => a.event - b.event).map(c => `<span class="mm-chip">${this._chipNm(c.name)} <b>GW${c.event}</b></span>`).join('')
+      : '<span class="dim">Belum memakai chip.</span>';
+
+    // Skuad GW terakhir
+    const pk = Store.leaguePicks[id] || Store.leaguePicks[String(id)];
+    let squad = '<div class="dim" style="font-size:12px">Skuad belum dimuat.</div>';
+    if (pk?.picks?.length && bs?.elements) {
+      const gw = pk.entry_history?.event;
+      const ac = pk.active_chip ? ` · chip aktif: <b>${this._chipNm(pk.active_chip)}</b>` : '';
+      let overlap = '';
+      const mine = Store.myPicks?.picks;
+      if (mine?.length && !isMe) {
+        const set = new Set(mine.map(p => p.element));
+        const same = pk.picks.filter(p => set.has(p.element)).length;
+        overlap = ` · sama dengan skuad saya: <b>${same}/15</b>`;
+      }
+      squad = `<div class="dim" style="font-size:11px;margin-bottom:6px">${gw ? 'GW' + gw : ''}${pk.entry_history?.points != null ? ` · ${pk.entry_history.points} poin` : ''}${ac}${overlap}</div>${this._pitch(pk)}`;
+    }
+
+    // Riwayat 8 GW terakhir
+    const recent = evs.slice(-8).reverse();
+    const histHtml = recent.length ? `<div class="pm-table-wrap"><table class="pm-table">
+      <thead><tr><th>GW</th><th class="r">Poin</th><th class="r">vs Liga</th><th class="r">Total</th><th class="r">Pos</th><th class="r">OR</th><th class="r">TF</th><th class="r">Bangku</th></tr></thead>
+      <tbody>${recent.map(ev => {
+        const net = (+ev.points || 0) - (+ev.event_transfers_cost || 0);
+        const a = avgOf(+ev.event);
+        const dv = a == null ? null : net - a;
+        const pos = this._posAt(table, id, +ev.event);
+        const chipUsed = chips.find(c => +c.event === +ev.event);
+        return `<tr>
+          <td class="dim">GW${ev.event}${chipUsed ? ' <span title="' + H.esc(chipUsed.name) + '">' + this._chipNm(chipUsed.name).split(' ')[0] + '</span>' : ''}</td>
+          <td class="mono r"><b>${ev.points}</b>${+ev.event_transfers_cost ? ` <span style="color:var(--red)">−${ev.event_transfers_cost}</span>` : ''}</td>
+          <td class="mono r" style="color:${dv == null ? 'var(--text3)' : dv >= 0 ? 'var(--green)' : 'var(--red)'}">${dv == null ? '–' : (dv >= 0 ? '+' : '') + dv.toFixed(1)}</td>
+          <td class="mono r">${ev.total_points}</td>
+          <td class="mono r">${pos ? '#' + pos : '–'}</td>
+          <td class="mono r dim">${ev.overall_rank ? (+ev.overall_rank).toLocaleString('id-ID') : '–'}</td>
+          <td class="mono r">${ev.event_transfers ?? 0}</td>
+          <td class="mono r dim">${ev.points_on_bench ?? 0}</td></tr>`;
+      }).join('')}</tbody></table></div>
+      <div class="dim" style="font-size:10px;margin-top:4px">vs Liga = poin bersih (setelah hit) dikurangi rata-rata peserta liga di GW itu · Pos = posisi di liga setelah GW itu</div>`
+      : '<div class="dim" style="font-size:12px">Riwayat belum dimuat.</div>';
+
+    // Transfer terakhir
+    const tr = (Store.managerTransfers[id] || Store.managerTransfers[String(id)] || []).slice()
+      .sort((a, b) => (b.event - a.event) || String(b.time || '').localeCompare(String(a.time || ''))).slice(0, 8);
+    const nm = eid => { const e = bs?.elements?.find(x => x.id === eid); return e ? `<span class="pl-link" data-pid="${e.id}">${H.esc(e.web_name)}</span>` : '#' + eid; };
+    const trHtml = tr.length ? `<div class="pm-table-wrap"><table class="pm-table">
+      <thead><tr><th>GW</th><th>Keluar</th><th></th><th>Masuk</th></tr></thead>
+      <tbody>${tr.map(t => `<tr><td class="dim">GW${t.event}</td>
+        <td style="color:var(--red)">${nm(t.element_out)} <span class="dim mono">£${(t.element_out_cost / 10).toFixed(1)}</span></td>
+        <td class="dim">→</td>
+        <td style="color:var(--green)">${nm(t.element_in)} <span class="dim mono">£${(t.element_in_cost / 10).toFixed(1)}</span></td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="dim" style="font-size:12px">Belum ada data transfer.</div>';
+
+    const gwLink = last ? `event/${last.event}` : 'history';
+    return `
+      <div class="pm-head">
+        <div class="mm-rank${m._pos <= 3 ? ' r' + m._pos : ''}"><small>Posisi</small>#${m._pos}</div>
+        <div class="pm-info">
+          <div class="pm-name">${H.esc(m.entryName)}${isMe ? ' <span class="pm-mine">Tim saya</span>' : ''}</div>
+          <div class="pm-fullname dim">${H.esc(m.playerName || '')}</div>
+          <div class="pm-chips">${chipHtml}</div>
+        </div>
+      </div>
+      ${stats}
+      <div class="pm-sec-title">Skuad</div>
+      ${squad}
+      <div class="pm-sec-title">Riwayat 8 GW Terakhir</div>
+      ${histHtml}
+      <div class="pm-sec-title">Transfer Terakhir</div>
+      ${trHtml}
+      <div class="pm-actions">
+        <a class="btn btn-secondary" href="https://fantasy.premierleague.com/entry/${id}/${gwLink}" target="_blank" rel="noopener">↗ Buka di FPL</a>
+        <button class="btn btn-secondary" type="button" onclick="Modal.copyLink(this,'#manager/${id}')">🔗 Salin link</button>
+      </div>`;
+  },
+
+  // Posisi manajer di liga setelah GW tertentu (memakai leagueMatrix bila ada).
+  _posAt(table, id, gw) {
+    const mx = Store.leagueMatrix;
+    if (mx?.gwLabels?.length) {
+      const i = mx.gwLabels.indexOf(gw);
+      const s = mx.series?.find(x => +x.entryId === id);
+      if (i >= 0 && s?.ranks?.[i] != null) return s.ranks[i];
+    }
+    return null;
   },
 };
 
@@ -5894,8 +6120,8 @@ const Render = {
       return `<tr class="${isMe?'highlight-row':''}">
         <td class="rekap-rank ${rCls}">${rnk}</td>
         <td class="${dCls}" style="font-size:14px">${dStr}</td>
-        <td style="font-size:15px;font-weight:${isMe?700:400}">${e.entryName}</td>
-        <td class="dim">${e.playerName||'–'}</td>
+        <td style="font-size:15px;font-weight:${isMe?700:400}"><span class="pl-link" data-entry="${e.entryId}">${H.esc(e.entryName)}</span></td>
+        <td class="dim"><span class="pl-link" data-entry="${e.entryId}">${H.esc(e.playerName||'–')}</span></td>
         <td class="rekap-ep">${e.eventTotal??'–'}</td>
         <td class="rekap-tp">${e.total||0}</td>
         ${hasHist?`<td class="mono dim r" style="font-size:12px" title="Transfer tanpa chip WC/FH">${trans!=null?trans:'–'}</td>`:''}
@@ -9496,6 +9722,7 @@ const App = {
       Nav.goTab('league');
       if (Store.subtab['league'] === 'charts') setTimeout(()=>Charts.buildAll(), 200);
     }
+    ManagerModal.refresh();
 
     // ── Phase 2: Transfers + Info (try GitHub first) ──
     const ghTransfers = await Fetch.githubJSON('transfers.json');
@@ -9530,6 +9757,7 @@ const App = {
 
     // Final re-render
     if (Nav.current === 'league') Nav.goTab('league');
+    ManagerModal.refresh();
   },
 
   // Wrapper — delegates to global fetchAndSetLeagues for onboarding preview
