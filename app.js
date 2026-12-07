@@ -2240,6 +2240,7 @@ const Modal = {
   _root: null,
   _isOpen: false,
   _hasHist: false,     // true bila kita sudah push history state {fplModal:true}
+  _depth: 0,           // jumlah level popup di history (pemain di dalam tim peserta = 2, dst.)
   _lastFocus: null,
 
   _ensure() {
@@ -2250,11 +2251,13 @@ const Modal = {
       <div class="pm-backdrop"></div>
       <div class="pm-panel" role="dialog" aria-modal="true">
         <div class="pm-handle"></div>
+        <button class="pm-back" type="button" aria-label="Kembali" hidden>‹ Kembali</button>
         <button class="pm-close" type="button" aria-label="Tutup">✕</button>
         <div class="pm-body"></div>
       </div>`;
     r.querySelector('.pm-backdrop').addEventListener('click', () => this.close());
     r.querySelector('.pm-close').addEventListener('click', () => this.close());
+    r.querySelector('.pm-back').addEventListener('click', () => this.back());
     document.body.appendChild(r);
     this._root = r;
     return r;
@@ -2282,8 +2285,7 @@ const Modal = {
       }
       const mEl = t.closest('[data-entry]');
       if (mEl && +mEl.dataset.entry) {
-        e.stopPropagation();
-        e.preventDefault();
+        // Tanpa stopPropagation: onclick bawaan (mis. sorot kolom heatmap Transfer) tetap jalan.
         ManagerModal.open(+mEl.dataset.entry);
         return;
       }
@@ -2299,11 +2301,18 @@ const Modal = {
       if (e.key === 'Escape' && this._isOpen) { e.preventDefault(); this.close(); }
     });
     window.addEventListener('popstate', () => {
-      // Back ditekan: kalau state teratas bukan milik kita, tutup modal.
-      if (this._isOpen && !(history.state && history.state.fplModal)) {
-        this._hasHist = false;
-        this._teardown();
+      if (!this._isOpen) return;
+      const st = history.state;
+      if (st && st.fplModal) {
+        // Back/Forward antar level popup: tampilkan isi sesuai hash entri itu.
+        this._depth = st.d || 1;
+        this.handleHash(false);
+        this._syncBack();
+        return;
       }
+      // State teratas bukan milik kita: tutup modal.
+      this._hasHist = false;
+      this._teardown();
     });
   },
 
@@ -2325,15 +2334,33 @@ const Modal = {
       try {
         if (history.state && history.state.fplModal && hash && location.hash === hash) {
           this._hasHist = true;   // masuk lewat Forward ke entri modal yang sama: jangan push lagi
+          this._depth = history.state.d || 1;
         } else {
-          history.pushState({ fplModal: true }, '', url);
+          history.pushState({ fplModal: true, d: 1 }, '', url);
           this._hasHist = true;
+          this._depth = 1;
         }
-      } catch { this._hasHist = false; }
+      } catch { this._hasHist = false; this._depth = 0; }
       r.querySelector('.pm-close').focus({ preventScroll: true });
-    } else if (hash && this._hasHist) {
-      try { history.replaceState({ fplModal: true }, '', url); } catch {}
+    } else if (hash && this._hasHist && hash !== location.hash) {
+      // Popup baru dari dalam popup (mis. pemain di skuad peserta): level baru di history,
+      // supaya Back (tombol ‹ atau Back HP) kembali satu level, bukan langsung menutup.
+      try {
+        history.pushState({ fplModal: true, d: this._depth + 1 }, '', url);
+        this._depth++;
+      } catch {}
     }
+    this._syncBack();
+  },
+
+  _syncBack() {
+    const b = this._root && this._root.querySelector('.pm-back');
+    if (b) b.hidden = !(this._hasHist && this._depth > 1);
+  },
+
+  back() {
+    if (this._hasHist && this._depth > 1) history.back();
+    else this.close();
   },
 
   // Buka modal dari location.hash (#player/ID atau #team/SHORT).
@@ -2370,8 +2397,8 @@ const Modal = {
   close() {
     if (!this._isOpen) return;
     if (this._hasHist && history.state && history.state.fplModal) {
-      // popstate handler yang akan menutup
-      history.back();
+      // Mundur melewati semua level popup sekaligus; popstate handler yang menutup.
+      history.go(-(history.state.d || this._depth || 1));
       return;
     }
     this._hasHist = false;
@@ -2381,6 +2408,7 @@ const Modal = {
   _teardown() {
     if (!this._isOpen) return;
     this._isOpen = false;
+    this._depth = 0;
     this._root.classList.remove('open');
     document.body.classList.remove('pm-lock');
     const f = this._lastFocus;
@@ -4817,9 +4845,9 @@ const Render = {
         ${sel(m1Id,'_h2h1')} <span style="color:var(--gold);font-weight:700;font-size:18px">VS</span> ${sel(m2Id,'_h2h2')}
       </div>
       <div class="stat-strip">
-        <div class="stat-box"><div class="stat-label">${m1.entryName||'?'}</div><div class="stat-val">${t1}</div></div>
+        <div class="stat-box"><div class="stat-label"><span class="pl-link" data-entry="${m1.entryId}">${H.esc(m1.entryName||'?')}</span></div><div class="stat-val">${t1}</div></div>
         <div class="stat-box"><div class="stat-label">GW Menang</div><div class="stat-val" style="color:var(--green)">${w1} - ${draws} - ${w2}</div></div>
-        <div class="stat-box"><div class="stat-label">${m2.entryName||'?'}</div><div class="stat-val">${t2}</div></div>
+        <div class="stat-box"><div class="stat-label"><span class="pl-link" data-entry="${m2.entryId}">${H.esc(m2.entryName||'?')}</span></div><div class="stat-val">${t2}</div></div>
         <div class="stat-box"><div class="stat-label">Selisih</div><div class="stat-val ${t1>t2?'':'s-lo'}">${t1-t2>0?'+':''}${t1-t2}</div></div>
       </div>
       <div class="table-wrap max-h">
@@ -6327,33 +6355,33 @@ const Render = {
       // ── COLUMN 1: Weekly highlights ──
       // 1. Manager of the Week
       const motw = gwData.reduce((a, b) => b.gwPts > a.gwPts ? b : a, gwData[0]);
-      items.push({ icon:'🎯', label:'Manager of the Week', val:`${motw.gwPts} pts (GW${hgw})`, sub:motw.name });
+      items.push({ icon:'🎯', label:'Manager of the Week', val:`${motw.gwPts} pts (GW${hgw})`, sub:motw.name, eid:motw.entryId });
 
       // 2. Biggest Rise
       const rise = gwData.reduce((a, b) => b._leagueDelta > a._leagueDelta ? b : a, gwData[0]);
-      if (rise._leagueDelta > 0) items.push({ icon:'📈', label:'Biggest Rise', val:`+${rise._leagueDelta} pos → #${rise._leaguePos}`, sub:rise.name, cls:'s-hi' });
+      if (rise._leagueDelta > 0) items.push({ icon:'📈', label:'Biggest Rise', val:`+${rise._leagueDelta} pos → #${rise._leaguePos}`, sub:rise.name, eid:rise.entryId, cls:'s-hi' });
       else items.push({ icon:'📈', label:'Biggest Rise', val:'– (tidak ada)', sub:'' });
 
       // 3. Biggest Fall
       const fall = gwData.reduce((a, b) => b._leagueDelta < a._leagueDelta ? b : a, gwData[0]);
-      if (fall._leagueDelta < 0) items.push({ icon:'📉', label:'Biggest Fall', val:`${fall._leagueDelta} pos → #${fall._leaguePos}`, sub:fall.name, cls:'s-lo' });
+      if (fall._leagueDelta < 0) items.push({ icon:'📉', label:'Biggest Fall', val:`${fall._leagueDelta} pos → #${fall._leaguePos}`, sub:fall.name, eid:fall.entryId, cls:'s-lo' });
       else items.push({ icon:'📉', label:'Biggest Fall', val:'– (tidak ada)', sub:'' });
 
       // 4. Best Overall Rank
       const bestRank = gwData.filter(d => d.overallRank > 0).reduce((a, b) => b.overallRank < a.overallRank ? b : a, gwData[0]);
-      if (bestRank.overallRank > 0) items.push({ icon:'🌍', label:'Best Overall Rank', val:`#${bestRank.overallRank.toLocaleString()}`, sub:bestRank.name });
+      if (bestRank.overallRank > 0) items.push({ icon:'🌍', label:'Best Overall Rank', val:`#${bestRank.overallRank.toLocaleString()}`, sub:bestRank.name, eid:bestRank.entryId });
       else items.push({ icon:'🌍', label:'Best Overall Rank', val:'–', sub:'' });
 
       // 5. Best GW Score (Week)
       {
         const bestWeek = [...gwData].sort((a,b) => b.gwPts - a.gwPts)[0];
-        items.push({ icon:'⭐', label:'Best GW Score (Week)', val:`${bestWeek.gwPts} pts (GW${hgw})`, sub:bestWeek.name, cls:'s-hi' });
+        items.push({ icon:'⭐', label:'Best GW Score (Week)', val:`${bestWeek.gwPts} pts (GW${hgw})`, sub:bestWeek.name, eid:bestWeek.entryId, cls:'s-hi' });
       }
 
       // 6. Worst GW Score (Week)
       {
         const worstWeek = [...gwData].filter(d => d.gwPts > 0).sort((a,b) => a.gwPts - b.gwPts)[0] || gwData[0];
-        items.push({ icon:'💔', label:'Worst GW Score (Week)', val:`${worstWeek.gwPts} pts (GW${hgw})`, sub:worstWeek.name, cls:'s-lo' });
+        items.push({ icon:'💔', label:'Worst GW Score (Week)', val:`${worstWeek.gwPts} pts (GW${hgw})`, sub:worstWeek.name, eid:worstWeek.entryId, cls:'s-lo' });
       }
 
       // 7. Best GW Score (Season)
@@ -6364,10 +6392,10 @@ const Render = {
           const events = h?.current || (Array.isArray(h) ? h : []);
           events.forEach(e => {
             const pts = Number(e.points) || 0;
-            if (pts > best.pts) best = { pts, gw: Number(e.event), name: d.name };
+            if (pts > best.pts) best = { pts, gw: Number(e.event), name: d.name, entryId: d.entryId };
           });
         });
-        items.push({ icon:'🏅', label:'Best GW Score (Season)', val:`${best.pts} pts (GW${best.gw})`, sub:best.name, cls:'s-hi' });
+        items.push({ icon:'🏅', label:'Best GW Score (Season)', val:`${best.pts} pts (GW${best.gw})`, sub:best.name, eid:best.entryId, cls:'s-hi' });
       }
 
       // 8. Worst GW Score (Season)
@@ -6378,10 +6406,10 @@ const Render = {
           const events = h?.current || (Array.isArray(h) ? h : []);
           events.forEach(e => {
             const pts = Number(e.points) || 0;
-            if (pts < worst.pts && pts > 0) worst = { pts, gw: Number(e.event), name: d.name };
+            if (pts < worst.pts && pts > 0) worst = { pts, gw: Number(e.event), name: d.name, entryId: d.entryId };
           });
         });
-        items.push({ icon:'😱', label:'Worst GW Score (Season)', val:`${worst.pts} pts (GW${worst.gw})`, sub:worst.name, cls:'s-lo' });
+        items.push({ icon:'😱', label:'Worst GW Score (Season)', val:`${worst.pts} pts (GW${worst.gw})`, sub:worst.name, eid:worst.entryId, cls:'s-lo' });
       }
 
       // 9. Best Captain Pick / 10. Worst Captain Pick
@@ -6413,13 +6441,13 @@ const Render = {
           // Best
           capData.sort((a,b) => b.effectivePts - a.effectivePts || b.gwPts - a.gwPts);
           const best = capData[0];
-          items.push({ icon:'👑', label:'Best Captain Pick', val:`${best.effectivePts} pts`, sub:`${best.player} (${best.basePts}×${best.mult}) — ${best.name}`, cls:'s-hi' });
+          items.push({ icon:'👑', label:'Best Captain Pick', val:`${best.effectivePts} pts`, sub:`${best.player} (${best.basePts}×${best.mult}) — ${best.name}`, eid:best.entryId, cls:'s-hi' });
 
           // Worst: must be different manager
           capData.sort((a,b) => a.effectivePts - b.effectivePts || a.gwPts - b.gwPts);
           const worst = capData.find(c => c.entryId !== best.entryId);
           if (worst) {
-            items.push({ icon:'💀', label:'Worst Captain Pick', val:`${worst.effectivePts} pts`, sub:`${worst.player} (${worst.basePts}×${worst.mult}) — ${worst.name}`, cls:'s-lo' });
+            items.push({ icon:'💀', label:'Worst Captain Pick', val:`${worst.effectivePts} pts`, sub:`${worst.player} (${worst.basePts}×${worst.mult}) — ${worst.name}`, eid:worst.entryId, cls:'s-lo' });
           } else {
             items.push({ icon:'💀', label:'Worst Captain Pick', val:'–', sub:'Semua memilih captain yang sama' });
           }
@@ -6435,23 +6463,23 @@ const Render = {
       // ── COLUMN 2: Season highlights ──
       // 9. Most Transfers (Season)
       const mostTrans = gwData.reduce((a, b) => b.totalTrans > a.totalTrans ? b : a, gwData[0]);
-      items.push({ icon:'🔄', label:'Most Transfers (Season)', val:`${mostTrans.totalTrans} transfers`, sub:mostTrans.name });
+      items.push({ icon:'🔄', label:'Most Transfers (Season)', val:`${mostTrans.totalTrans} transfers`, sub:mostTrans.name, eid:mostTrans.entryId });
 
       // 10. Least Transfers (Season)
       const leastTrans = gwData.reduce((a, b) => b.totalTrans < a.totalTrans ? b : a, gwData[0]);
-      items.push({ icon:'😴', label:'Least Transfers (Season)', val:`${leastTrans.totalTrans} transfers`, sub:leastTrans.name });
+      items.push({ icon:'😴', label:'Least Transfers (Season)', val:`${leastTrans.totalTrans} transfers`, sub:leastTrans.name, eid:leastTrans.entryId });
 
       // 11. Best Team Value
       const bestVal = gwData.reduce((a, b) => b.value > a.value ? b : a, gwData[0]);
-      if (bestVal.value > 0) items.push({ icon:'💰', label:'Best Team Value', val:`£${(bestVal.value/10).toFixed(1)}`, sub:bestVal.name });
+      if (bestVal.value > 0) items.push({ icon:'💰', label:'Best Team Value', val:`£${(bestVal.value/10).toFixed(1)}`, sub:bestVal.name, eid:bestVal.entryId });
 
       // 12. Lowest Team Value
       const lowVal = gwData.filter(d => d.value > 0).reduce((a, b) => b.value < a.value ? b : a, gwData[0]);
-      if (lowVal.value > 0) items.push({ icon:'🪙', label:'Lowest Team Value', val:`£${(lowVal.value/10).toFixed(1)}`, sub:lowVal.name });
+      if (lowVal.value > 0) items.push({ icon:'🪙', label:'Lowest Team Value', val:`£${(lowVal.value/10).toFixed(1)}`, sub:lowVal.name, eid:lowVal.entryId });
 
       // 13. Most Pts on Bench
       const benchK = gwData.reduce((a, b) => b.benchPts > a.benchPts ? b : a, gwData[0]);
-      items.push({ icon:'💺', label:'Most Pts on Bench', val:`${benchK.benchPts} pts`, sub:benchK.name });
+      items.push({ icon:'💺', label:'Most Pts on Bench', val:`${benchK.benchPts} pts`, sub:benchK.name, eid:benchK.entryId });
 
       // 14. Most Bench Pts (Season)
       const benchSeason = gwData.map(d => {
@@ -6460,15 +6488,15 @@ const Render = {
         return { ...d, totalBench: events.reduce((s, e) => s + (Number(e.points_on_bench) || 0), 0) };
       });
       const benchSK = benchSeason.reduce((a, b) => b.totalBench > a.totalBench ? b : a, benchSeason[0]);
-      if (benchSK?.totalBench > 0) items.push({ icon:'🛋️', label:'Most Bench Pts (Season)', val:`${benchSK.totalBench} pts`, sub:benchSK.name });
+      if (benchSK?.totalBench > 0) items.push({ icon:'🛋️', label:'Most Bench Pts (Season)', val:`${benchSK.totalBench} pts`, sub:benchSK.name, eid:benchSK.entryId });
 
       // 15. Transfer Hit this Week
       const hitMan = gwData.filter(d => d.gwTransCost > 0).reduce((a, b) => (b.gwTransCost > a.gwTransCost ? b : a), {gwTransCost:0});
-      items.push({ icon:'💸', label:'Transfer Hit (Week)', val: hitMan.gwTransCost > 0 ? `-${hitMan.gwTransCost} pts` : '0 pts', sub: hitMan.name||'Tidak ada hit', cls: hitMan.gwTransCost > 0 ? 's-lo' : '' });
+      items.push({ icon:'💸', label:'Transfer Hit (Week)', val: hitMan.gwTransCost > 0 ? `-${hitMan.gwTransCost} pts` : '0 pts', sub: hitMan.name||'Tidak ada hit', eid: hitMan.gwTransCost > 0 ? hitMan.entryId : null, cls: hitMan.gwTransCost > 0 ? 's-lo' : '' });
 
       // 16. Most Total Hits (Season)
       const mostHits = gwData.reduce((a, b) => b.totalHits > a.totalHits ? b : a, gwData[0]);
-      items.push({ icon:'🩸', label:'Most Hits Taken (Season)', val: mostHits.totalHits > 0 ? `-${mostHits.totalHits} pts` : '0 pts', sub: mostHits.name, cls: mostHits.totalHits > 0 ? 's-lo' : '' });
+      items.push({ icon:'🩸', label:'Most Hits Taken (Season)', val: mostHits.totalHits > 0 ? `-${mostHits.totalHits} pts` : '0 pts', sub: mostHits.name, eid: mostHits.entryId, cls: mostHits.totalHits > 0 ? 's-lo' : '' });
     }
 
     if (!items.length) return '<div class="dim" style="padding:12px">Menunggu data history dimuat…</div>';
@@ -6482,7 +6510,7 @@ const Render = {
         <div class="hl-content">
           <div class="hl-label">${it.label}</div>
           <div class="hl-val ${it.cls||''}">${it.val}</div>
-          <div class="hl-sub">${it.sub}</div>
+          <div class="hl-sub">${it.eid && it.sub ? `<span class="pl-link" data-entry="${it.eid}">${it.sub}</span>` : it.sub}</div>
         </div>
       </div>`).join('')}
     </div>`;
@@ -6509,7 +6537,7 @@ const Render = {
 
     const head = managers.map((m,i)=>{
       const isMe=m.entryName.toLowerCase().includes(myName);
-      return `<th class="${isMe?'hm-me-head':''}" data-col="${i}" style="min-width:72px;max-width:72px;overflow:hidden;text-overflow:ellipsis;font-size:10px;padding:6px 4px;cursor:pointer;text-align:center" title="${m.entryName}" onclick="UI.highlightHeatmapCol(${i})">${m.entryName.split(' ')[0]}</th>`;
+      return `<th class="${isMe?'hm-me-head':''}" data-col="${i}" data-entry="${m.entryId}" style="min-width:72px;max-width:72px;overflow:hidden;text-overflow:ellipsis;font-size:10px;padding:6px 4px;cursor:pointer;text-align:center" title="${m.entryName}" onclick="UI.highlightHeatmapCol(${i})">${m.entryName.split(' ')[0]}</th>`;
     }).join('');
 
     // Compute totals per manager (only count numeric transfers, not chips)
@@ -7554,7 +7582,7 @@ const Charts = {
       const fullName = s.playerName ? `${s.name} (${s.playerName})` : s.name;
       const lbl=`<text x="${lastPt.x+10}" y="${lastPt.y+4}" fill="${col}" font-size="${s.isMe?12:10}"
         font-weight="${s.isMe?700:400}" font-family="Barlow Condensed,sans-serif">${fullName} ${tie}#${lastR}</text>`;
-      return `<g class="bump-manager">
+      return `<g class="bump-manager" data-entry="${s.entryId}">
         <path class="bump-line ${s.isMe?'hl':''}" d="${d}" stroke="${col}" stroke-width="${thick}" opacity="${opa}" fill="none"/>
         ${dots}${lbl}
       </g>`;
@@ -7605,7 +7633,7 @@ const Charts = {
       const gwCls=gwMax!==gwMin ? (gw===gwMax?' hi':gw===gwMin?' lo':'') : '';
       return `<div class="stb-row${me?' me':''}">
         <span class="stb-rank">${i+1}</span>
-        <span class="stb-name" title="${esc(m.entryName)}">${esc(m.entryName)}</span>
+        <span class="stb-name pl-link" data-entry="${m.entryId}" title="${esc(m.entryName)}">${esc(m.entryName)}</span>
         <span class="stb-tot">${tot.toLocaleString('id-ID')}</span>
         <span class="stb-gw${gwCls}">${gw}</span>
         <span class="stb-bars"><span class="stb-bar"><i style="width:${(tot/maxTot*100).toFixed(1)}%"></i></span><span class="stb-bar gw"><i class="${gwCls.trim()}" style="width:${(gwMax>0?gw/gwMax*100:0).toFixed(1)}%"></i></span></span>

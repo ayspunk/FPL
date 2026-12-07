@@ -2437,6 +2437,17 @@ body.pm-lock { overflow: hidden; }
   font-size: 11px; padding: 2px 7px; border-radius: 10px;
   background: var(--bg3); border: 1px solid var(--border); white-space: nowrap;
 }
-.mm-pitch { min-height: 0; height: 470px; flex: none; }
+.mm-pitch { min-height: 0; height: 560px; flex: none; }
 .mm-pitch .pitch-row { padding: 2px 4px; }
-@media (max-width: 600px) { .mm-pitch { height: 420px; } .mm-rank { width: 64px; height: 64px; font-size: 22px; } }
+@media (max-width: 600px) { .mm-pitch { height: 500px; } .mm-rank { width: 64px; height: 64px; font-size: 22px; } }
+.bump-manager[data-entry] { cursor: pointer; }
+.pm-back {
+  position: sticky; top: 8px; float: left; margin: 8px 0 0 8px; z-index: 2;
+  height: 32px; padding: 0 12px; border-radius: 16px;
+  background: var(--bg4); color: var(--text2); border: 1px solid var(--border2);
+  font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.pm-back:hover { color: var(--text); border-color: var(--border3); }
+.pm-back[hidden] { display: none; }
+/* Saat tombol Kembali tampil, isi mulai di bawah baris tombol */
+.pm-back:not([hidden]) ~ .pm-body { clear: both; padding-top: 8px; }
