@@ -670,6 +670,7 @@ const Process = {
 
   // ── Bootstrap → Players ───────────────────────────────
   fromBootstrap(bs, fixtures, liveData) {
+    Store._liveSrcGW = liveData?._gw || Store.currentGW;
     const gwEv = bs.events.find(e => e.is_current) || bs.events.find(e => e.is_next);
     const gw   = gwEv?.id || 1;
 
@@ -884,6 +885,7 @@ const Process = {
         _raw: p, // keep raw FPL data ref for dynamic scoring
         // Live
         livePoints: live.total_points ?? null,
+        liveMinutes: live.minutes ?? null,
         liveBonus:  live.bonus ?? 0,
         GWScore:    0,
       };
@@ -1505,6 +1507,7 @@ const Process = {
         ScoutScore: scored?.GWScore || 0,
         GWScore:    scored?.GWScore || 0,
         livePoints: scored?.livePoints ?? null,
+        liveMinutes: scored?.liveMinutes ?? null,
         scores:     scored?.scores || {},
       };
     });
@@ -2120,6 +2123,43 @@ const Nav = {
 // 6. HELPERS
 // ═══════════════════════════════════════════════════════
 const H = {
+  // ── Poin pemain per GW: "0" vs "-" ──
+  // Main (menit > 0) → angka, termasuk 0. Tidak main padahal semua laga timnya
+  // di GW itu sudah selesai (atau tim blank) → "-". Laga belum mulai/masih
+  // berjalan dan ia belum masuk → '' (kosong). Tanpa data menit → angka (perilaku lama).
+  _elById(id) {
+    const bs = Store.bootstrap;
+    if (!bs?.elements) return null;
+    if (H._elMapSrc !== bs) { H._elMapSrc = bs; H._elMap = new Map(bs.elements.map(e => [e.id, e])); }
+    return H._elMap.get(+id) || null;
+  },
+  // GW milik data live yang sedang dipakai (lihat UI.changeTargetGW).
+  // Dicatat oleh Process.fromBootstrap: data live dari live-all membawa _gw, selain itu GW berjalan.
+  liveGW: () => Store._liveSrcGW || Store.currentGW,
+  gwState(id, minutes, gw = H.liveGW()) {
+    if (minutes > 0) return 'played';
+    const el = H._elById(id);
+    if (!el || !gw) return 'played';
+    const fx = (Store.fixtures || []).filter(f => f.event === gw && (f.team_h === el.team || f.team_a === el.team));
+    return fx.every(f => f.finished || f.finished_provisional) ? 'dnp' : 'pending';
+  },
+  gwPts(id, pts, minutes, mult = 1, gw) {
+    if (pts == null) return null;
+    if (minutes == null) return pts * mult;
+    const st = H.gwState(id, minutes, gw);
+    return st === 'played' ? pts * mult : st === 'dnp' ? '-' : '';
+  },
+  // Riwayat per GW (tanpa id pemain): 0 menit di GW lampau → "-"; GW berjalan
+  // atau sesudahnya → '' karena laganya bisa belum dimainkan. Poin ≠ 0 selalu tampil.
+  histPts: (gw, pts, mins) => (mins > 0 || pts) ? pts : (gw >= Store.currentGW ? '' : '-'),
+  // Tooltip jam kickoff untuk pemain yang laganya belum selesai.
+  gwKickoff(id, gw = H.liveGW()) {
+    const el = H._elById(id);
+    if (!el) return '';
+    const f = (Store.fixtures || []).find(f => f.event === gw && !(f.finished || f.finished_provisional) && (f.team_h === el.team || f.team_a === el.team));
+    if (!f?.kickoff_time) return '';
+    return f.started ? 'Laga sedang berjalan' : 'Kickoff ' + new Date(f.kickoff_time).toLocaleString('id-ID', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  },
   loader: (msg='Memuat…') =>
     `<div class="loader-wrap"><div class="spinner"></div><div class="loader-text">${msg}</div></div>`,
   error:  msg => `<div class="error-box">⚠ ${msg}</div>`,
@@ -2161,7 +2201,7 @@ const H = {
     return { top, beat, emoji, label, color };
   },
 
-  ptsClass:   p => p==null?'dim':+p>=8?'pts-great':+p>=5?'pts-good':+p>=2?'pts-ok':'pts-bad',
+  ptsClass:   p => p==null||p===''||p==='-'?'dim':+p>=8?'pts-great':+p>=5?'pts-good':+p>=2?'pts-ok':'pts-bad',
 
   fdrClass(v) {
     if (!v||v<=0) return 'fdr-none';
@@ -2737,7 +2777,7 @@ const PlayerModal = {
       const h = Math.max(3, Math.round(Math.max(0, g.pts) / maxP * 64));
       const opp = g.opps.length ? g.opps.map(o => `${H.esc(o.s)}${o.h ? 'H' : 'A'}`).join('+') : '';
       return `<div class="pm-bar-col">
-        <div class="pm-bar-val ${H.ptsClass(g.pts)}">${g.pts}</div>
+        <div class="pm-bar-val ${H.ptsClass(H.histPts(g.round, g.pts, g.mins))}">${H.histPts(g.round, g.pts, g.mins)}</div>
         <div class="pm-bar-track"><div class="pm-bar ${H.ptsClass(g.pts)}" style="height:${h}px"></div></div>
         <div class="pm-bar-gw">${g.round}</div>
         <div class="pm-bar-opp">${opp || '&nbsp;'}</div>
@@ -2852,9 +2892,13 @@ const PlayerModal = {
   _lastPtsHtml(data) {
     if (!data?.rows?.length) return '–';
     const by = new Map();
-    data.rows.forEach(r => by.set(r.round, (by.get(r.round) || 0) + (+r.total_points || 0)));
+    data.rows.forEach(r => {
+      const g = by.get(r.round) || { pts: 0, mins: 0 };
+      g.pts += +r.total_points || 0; g.mins += +r.minutes || 0;
+      by.set(r.round, g);
+    });
     const last = [...by.entries()].sort((x, y) => x[0] - y[0]).slice(-5);
-    return `<div class="cmp-last">${last.map(([, p]) => `<span class="mono ${H.ptsClass(p)}">${p}</span>`).join('')}</div>`;
+    return `<div class="cmp-last">${last.map(([gw, g]) => { const v = H.histPts(gw, g.pts, g.mins); return `<span class="mono ${H.ptsClass(v)}">${v}</span>`; }).join('')}</div>`;
   },
 
   _cmpHtml(ea, eb) {
@@ -3134,17 +3178,17 @@ const ManagerModal = {
     const bs = Store.bootstrap;
     const live = {};
     if (Store.liveEvent?.elements && (!Store.currentGW || pk.entry_history?.event === Store.currentGW))
-      Store.liveEvent.elements.forEach(e => { live[e.id] = e.stats?.total_points; });
+      Store.liveEvent.elements.forEach(e => { live[e.id] = e.stats; });
+    const gwOf = pk.entry_history?.event || Store.currentGW;
     const chip = (pick) => {
       const el = bs.elements.find(e => e.id === pick.element);
       if (!el) return '';
       const team = bs.teams.find(t => t.id === el.team);
       const p = { id: el.id, Position: this.POS[el.element_type], Team: team?.short_name || '', TeamCode: team?.code || 0 };
       const badge = pick.is_captain ? '<div class="p-cap-badge cap-badge">C</div>' : pick.is_vice_captain ? '<div class="p-cap-badge vc-badge">V</div>' : '';
-      const raw = live[el.id];
-      const mult = pick.multiplier || 0;
-      const pts = raw == null ? null : (mult ? raw * mult : raw);
-      const ptsHtml = pts == null ? '' : `<div class="p-chip-pts ${H.ptsClass(pts)}">${pts}</div>`;
+      const st = live[el.id];
+      const pts = H.gwPts(el.id, st?.total_points, st?.minutes, pick.multiplier || 1, gwOf);
+      const ptsHtml = pts == null || pts === '' ? '' : `<div class="p-chip-pts ${H.ptsClass(pts)}">${pts}</div>`;
       const d = el.status && el.status !== 'a' ? ' doubt' : '';
       return `<div class="player-chip${pick.is_captain ? ' is-cap' : pick.is_vice_captain ? ' is-vc' : ''}${d}" data-pid="${el.id}" title="${H.esc(el.web_name)} (${H.esc(p.Team)}) · £${(el.now_cost / 10).toFixed(1)}">
         ${H.pitchPhoto(p, badge)}
@@ -3947,7 +3991,8 @@ const Render = {
     const rows = filtered.map((p,i)=>{
       const sc=p.GWScore, bw=Math.round(sc/maxS*100);
       const d=p.doubt?'<span class="doubt-tag">⚠</span>':'';
-      const live=p.livePoints!=null?`<span style="color:var(--gold);font-size:11px"> [${p.livePoints}pts]</span>`:'';
+      const lp=H.gwPts(p.id,p.livePoints,p.liveMinutes);
+      const live=lp!=null&&lp!==''?`<span style="color:var(--gold);font-size:11px"> [${lp}${lp==='-'?'':'pts'}]</span>`:'';
       return `<tr>
         <td class="dim" style="width:32px">${i+1}</td>
         <td>${H.posPill(p.Position)}</td>
@@ -4158,9 +4203,10 @@ const Render = {
       const isCap = f.cap && p.id===f.cap.id;
       const isVC  = f.vc && p.id===f.vc.id;
       const badge = isCap?'<span class="cap-tag">★ C</span>':isVC?'<span class="vc-tag">☆ V</span>':'';
+      const lp = H.gwPts(p.id, p.livePoints, p.liveMinutes);
       const ptsCell = ptsCol
-        ? `<td class="mono r ${H.ptsClass(p.livePoints)}" style="font-weight:700">
-            ${p.livePoints!=null?p.livePoints:'–'}${isCap&&p.livePoints!=null?`<span class="cap-x2"> ×2=${p.livePoints*2}</span>`:''}
+        ? `<td class="mono r ${H.ptsClass(lp)}" style="font-weight:700"${lp===''?` title="${H.gwKickoff(p.id)}"`:''}>
+            ${lp!=null?lp:'–'}${isCap&&typeof lp==='number'?`<span class="cap-x2"> ×2=${lp*2}</span>`:''}
            </td>`
         : '';
       return `<tr class="${cls}${isCap?' row-cap':''}${isVC?' row-vc':''}">
@@ -4189,8 +4235,9 @@ const Render = {
         if (!p) return;
         const sc = p.GWScore;
         const d = p.doubt ? '<span class="doubt-tag">⚠</span>' : '';
+        const lp = H.gwPts(p.id, p.livePoints, p.liveMinutes);
         const ptsCell = ptsCol
-          ? `<td class="mono r dim">${p.livePoints!=null?p.livePoints:'–'}</td>`
+          ? `<td class="mono r dim">${lp!=null?lp:'–'}</td>`
           : '';
         rows.push(`<tr style="opacity:0.6">
           <td style="font-size:11px;letter-spacing:1px;text-transform:uppercase;color:var(--text4)">B${i+1}</td>
@@ -4243,8 +4290,9 @@ const Render = {
       const isCap = f.cap && p.id===f.cap.id;
       const isVC  = f.vc && p.id===f.vc.id;
       const capBadge = isCap ? '<div class="p-cap-badge cap-badge">C</div>' : isVC ? '<div class="p-cap-badge vc-badge">V</div>' : '';
-      const ptsHtml = hasLive && p.livePoints!=null
-        ? `<div class="p-chip-pts ${H.ptsClass(p.livePoints)}">${isCap ? p.livePoints*2 : p.livePoints}</div>`
+      const lp = H.gwPts(p.id, p.livePoints, p.liveMinutes, isCap ? 2 : 1);
+      const ptsHtml = hasLive && lp!=null && lp!==''
+        ? `<div class="p-chip-pts ${H.ptsClass(lp)}">${lp}</div>`
         : '';
       const tip = `${p.Player} (${p.Team})\n${p.Position} · £${p.Price.toFixed(1)}\nGWScore: ${p.GWScore.toFixed(2)}\nFDR: ${H.numFmt(p.FDR_next,1)} · ${p.isHome?'Home':'Away'} vs ${p.opponent||'?'}\nPPG: ${H.numFmt(p.PPG,1)} · xGI: ${H.numFmt(p.xGI,2)}${p.isBlank?' · ⛔ BLANK':''}${p.isDGW?' · 2️⃣ DGW':''}`;
       const oppLabel = p.isBlank ? '<span class="p-opp-blank">⛔</span>'
@@ -4463,9 +4511,9 @@ const Render = {
         <td>${H.teamTag(p.Team)}</td>
         <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
         <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
-        <td class="mono r ${H.ptsClass(p.livePoints)}" style="font-weight:700">${p.livePoints!=null?p.livePoints:'–'}</td>
+        <td class="mono r ${H.ptsClass(H.gwPts(p.id,p.livePoints,p.liveMinutes))}" style="font-weight:700">${H.gwPts(p.id,p.livePoints,p.liveMinutes)??'–'}</td>
         <td class="c">${isCap?'<span style="background:var(--gold);color:#000;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:800">C ×2</span>':''}</td>
-        <td class="mono r" style="font-weight:700;color:${contrib>=8?'var(--green)':contrib>=4?'var(--blue)':'var(--text3)'}">${contrib}</td>
+        <td class="mono r" style="font-weight:700;color:${contrib>=8?'var(--green)':contrib>=4?'var(--blue)':'var(--text3)'}">${typeof H.gwPts(p.id,p.livePoints,p.liveMinutes)==='number'?contrib:(H.gwPts(p.id,p.livePoints,p.liveMinutes)??contrib)}</td>
       </tr>`;
     });
 
@@ -4502,7 +4550,7 @@ const Render = {
         <td style="font-weight:600">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
-        <td class="mono r ${H.ptsClass(p.livePoints)}" style="font-weight:700">${p.livePoints!=null?p.livePoints:'–'}</td>
+        <td class="mono r ${H.ptsClass(H.gwPts(p.id,p.livePoints,p.liveMinutes))}" style="font-weight:700">${H.gwPts(p.id,p.livePoints,p.liveMinutes)??'–'}</td>
         <td class="mono r" style="color:${diff>=0?'var(--green)':'var(--red)'}">
           ${p.livePoints!=null?(diff>=0?'+':'')+diff.toFixed(1):'–'}
         </td>
@@ -4707,6 +4755,7 @@ const Render = {
       .map(p => {
         const live = liveMap[p.id];
         const livePts = live?.total_points ?? null;
+        const liveMin = live?.minutes ?? null;
         // Captain score: heavily weight form, xGI, PPG, and FDR
         const capScore = +(
           (p.scores?.form || 0) * 0.25 +
@@ -4717,7 +4766,7 @@ const Render = {
           (p.scores?.ep_next || 0) * 0.10
         ).toFixed(2);
         const ep = +(bs?.elements?.find(e => e.id === p.id)?.ep_next || 0);
-        return { ...p, capScore: +capScore, ep, livePts };
+        return { ...p, capScore: +capScore, ep, livePts, liveMin };
       })
       .sort((a,b) => b.capScore - a.capScore)
       .slice(0, 10);
@@ -4727,7 +4776,8 @@ const Render = {
     const rows = candidates.map((p,i) => {
       const medal = i===0?'🥇':i===1?'🥈':i===2?'🥉':'';
       const liveCol = hasLive
-        ? `<td class="mono r ${H.ptsClass(p.livePts)}" style="font-weight:700">${p.livePts!=null?`${p.livePts} → <b style="color:var(--gold)">${p.livePts*2}</b>`:''}</td>`
+        ? (() => { const lp = H.gwPts(p.id, p.livePts, p.liveMin, 1, Store.currentGW);
+            return `<td class="mono r ${H.ptsClass(lp)}" style="font-weight:700">${typeof lp==='number'?`${lp} → <b style="color:var(--gold)">${lp*2}</b>`:(lp??'')}</td>`; })()
         : '';
       return `<tr class="${i===0?'highlight-row':''}">
         <td style="font-size:16px;text-align:center">${medal||i+1}</td>
@@ -6273,6 +6323,9 @@ const Render = {
     const liveMap = {};
     if (live?.elements) live.elements.forEach(el => { liveMap[el.id] = el.stats?.total_points || 0; });
     const liveP = (elId) => liveMap[elId] ?? liveMap[String(elId)] ?? 0;
+    const minMap = {};
+    if (live?.elements) live.elements.forEach(el => { minMap[el.id] = el.stats?.minutes ?? null; });
+    const liveMin = (elId) => minMap[elId] ?? null;
 
     if (hasHist) {
       // GW untuk statistik "Week": GW terakhir yang sudah SELESAI dan datanya lengkap.
@@ -6432,12 +6485,14 @@ const Render = {
           const basePts = liveP(cap.element);
           const mult = cap.multiplier || 2;
           const effectivePts = basePts * mult;
+          // "-" bila kapten (dan VC) tidak main sama sekali, "0" bila main tanpa poin.
+          const capShown = H.gwPts(cap.element, basePts, liveMin(cap.element), 1, Store.currentGW);
           capData.push({
             entryId: m.entryId,
             name: mgrName(m.entryId),
             player: playerName(cap.element) + (vcTook ? ' [VC]' : ''),
             elementId: cap.element,
-            basePts, mult, effectivePts,
+            basePts, mult, effectivePts, capShown,
             gwPts: gwData.find(d => d.entryId == m.entryId)?.gwPts || 0,
           });
         });
@@ -6449,13 +6504,14 @@ const Render = {
           // Best
           capData.sort((a,b) => b.effectivePts - a.effectivePts || b.gwPts - a.gwPts);
           const best = capData[0];
-          items.push({ icon:'👑', label:'Best Captain Pick', val:`${best.effectivePts} pts`, sub:`${best.player} (${best.basePts}×${best.mult}) — ${best.name}`, eid:best.entryId, cls:'s-hi' });
+          const capTxt = c => typeof c.capShown === 'number' ? `(${c.basePts}×${c.mult})` : c.capShown === '-' ? '(tidak main)' : '(belum main)';
+          items.push({ icon:'👑', label:'Best Captain Pick', val:`${best.capShown === '-' ? '-' : best.effectivePts + ' pts'}`, sub:`${best.player} ${capTxt(best)} — ${best.name}`, eid:best.entryId, cls:'s-hi' });
 
           // Worst: must be different manager
           capData.sort((a,b) => a.effectivePts - b.effectivePts || a.gwPts - b.gwPts);
           const worst = capData.find(c => c.entryId !== best.entryId);
           if (worst) {
-            items.push({ icon:'💀', label:'Worst Captain Pick', val:`${worst.effectivePts} pts`, sub:`${worst.player} (${worst.basePts}×${worst.mult}) — ${worst.name}`, eid:worst.entryId, cls:'s-lo' });
+            items.push({ icon:'💀', label:'Worst Captain Pick', val:`${worst.capShown === '-' ? '-' : worst.effectivePts + ' pts'}`, sub:`${worst.player} ${capTxt(worst)} — ${worst.name}`, eid:worst.entryId, cls:'s-lo' });
           } else {
             items.push({ icon:'💀', label:'Worst Captain Pick', val:'–', sub:'Semua memilih captain yang sama' });
           }
@@ -6659,7 +6715,8 @@ const Render = {
       const roleKey = roleMap[p.squad_role]||'xi';
       const d = p.status==='d'?'<span class="doubt-tag">⚠ doubt</span>':'';
       const sc= p.ScoutScore||0;
-      const live = p.livePoints!=null ? `<div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--gold);margin-top:4px">${p.livePoints} pts live</div>` : '';
+      const lp = H.gwPts(p.id, p.livePoints, p.liveMinutes);
+      const live = lp!=null && lp!=='' ? `<div style="font-family:'JetBrains Mono',monospace;font-size:13px;color:var(--gold);margin-top:4px">${lp==='-'?'- (tidak main)':`${lp} pts live`}</div>` : '';
       // Next fixtures from element-summary
       const pf = Store.playerFixtures[p.id];
       let fixHtml = '';
@@ -6752,9 +6809,9 @@ const Render = {
       const tip = `${p.Player} (${p.Team})\n${p.Position} · £${p.Price.toFixed(1)}\nScore: ${sc.toFixed(2)}\nFDR: ${H.numFmt(fdr,1)} · ${isHome?'Home':'Away'} vs ${opp}\nPPG: ${H.numFmt(p.PPG,1)} · xGI: ${H.numFmt(p.xGI,2)}`;
       const oppLabel = scored?.isBlank ? '<span class="p-opp-blank">⛔</span>'
         : `<span class="p-opp-vs">${opp}</span><span class="p-opp-ha">(${isHome?'H':'A'})</span>`;
-      const displayPts = isCap && p.livePoints != null ? p.livePoints * 2 : p.livePoints;
-      const ptsHtml = hasLive && p.livePoints != null
-        ? `<div class="p-chip-pts ${H.ptsClass(displayPts)}">${displayPts}${isCap?' (×2)':''}</div>`
+      const displayPts = H.gwPts(p.id, p.livePoints, p.liveMinutes, isCap ? 2 : 1);
+      const ptsHtml = hasLive && displayPts != null && displayPts !== ''
+        ? `<div class="p-chip-pts ${H.ptsClass(displayPts)}">${displayPts}${isCap&&typeof displayPts==='number'?' (×2)':''}</div>`
         : '';
       return `<div class="player-chip${isCap?' is-cap':isVC?' is-vc':''}${p.status==='d'?' doubt':''}" data-pid="${p.id}" title="${tip}">
         ${H.pitchPhoto(p, capBadge)}
@@ -6804,9 +6861,9 @@ const Render = {
                 ${starters.map(p => {
                   const scored = Store.scoredPlayers.find(sp=>sp.id===p.id);
                   const sc = p.ScoutScore||p.GWScore||0;
-                  const displayPts = p.is_captain && p.livePoints != null ? p.livePoints * 2 : p.livePoints;
+                  const displayPts = H.gwPts(p.id, p.livePoints, p.liveMinutes, p.is_captain ? 2 : 1);
                   const ptsCell = hasLive
-                    ? `<td class="mono r ${H.ptsClass(displayPts)}" style="font-weight:700">${p.livePoints!=null?(displayPts+(p.is_captain?' ×2':'')):'–'}</td>`
+                    ? `<td class="mono r ${H.ptsClass(displayPts)}" style="font-weight:700">${displayPts!=null?(displayPts+(p.is_captain&&typeof displayPts==='number'?' ×2':'')):'–'}</td>`
                     : '';
                   return `<tr class="${p.is_captain?'row-cap':''}">
                     <td class="dim" style="font-size:11px;text-transform:uppercase">${p.squad_role}${p.is_captain?' ⭐':p.is_vice_captain?' 🌟':''}</td>
@@ -6823,7 +6880,7 @@ const Render = {
                 ${bench.map(p => {
                   const sc = p.ScoutScore||p.GWScore||0;
                   const ptsCell = hasLive
-                    ? `<td class="mono r dim">${p.livePoints!=null?p.livePoints:'–'}</td>`
+                    ? `<td class="mono r dim">${H.gwPts(p.id,p.livePoints,p.liveMinutes)??'–'}</td>`
                     : '';
                   return `<tr style="opacity:.6"><td class="dim" style="font-size:11px">Bench</td>
                     <td>${H.pLink(p)}</td><td>${H.teamTag(p.Team)}</td><td></td>
@@ -8938,7 +8995,7 @@ const UI = {
             if (Store.mySquadData?.length) {
               Store.mySquadData.forEach(p => {
                 const live = liveData.elements?.find(e => e.id === p.id);
-                if (live) p.livePoints = live.stats.total_points;
+                if (live) { p.livePoints = live.stats.total_points; p.liveMinutes = live.stats.minutes ?? null; }
               });
             }
 
@@ -9252,9 +9309,13 @@ const UI = {
         if (wh) { Store._weightsHistory = wh; console.log(`[UI] ✓ Weights history loaded: ${Object.keys(wh).length} GWs`); }
       }
 
-      // Live data for target GW
-      if (Store._liveAllData?.[gw]) {
+      // Live data for target GW. GW berjalan: pakai Store.liveEvent (live-all
+      // bisa tertinggal berjam-jam, dan menit basi membuat pemain tampil "-").
+      if (gw === Store.currentGW && Store.liveEvent?.elements) {
+        liveData = Store.liveEvent;
+      } else if (Store._liveAllData?.[gw]) {
         liveData = {
+          _gw: gw,
           elements: Store._liveAllData[gw].map(e => ({
             id: e.id, stats: { total_points: e.tp, bonus: e.bn, minutes: e.mn }
           }))
@@ -9264,6 +9325,7 @@ const UI = {
         // Fallback: direct/proxy fetch
         liveData = await Fetch.liveEvent(gw);
         if (liveData) Cache.set(CFG.FPL + `event/${gw}/live/`, liveData, Cache.TTL.STATIC);
+        if (liveData && gw !== Store.currentGW) liveData = { ...liveData, _gw: gw };
       }
     } else if (gw === 0) {
       liveData = Store.liveEvent;
