@@ -555,12 +555,15 @@ const Fetch = {
     const url = base + filename;
     // League data files: always bust cache (CDN may be stale)
     const volatile = ['league-picks','league-standings','history','transfers','live'].some(k => filename.includes(k));
-    if (!volatile) {
+    // _ghBust diisi setelah update data dipicu dari PWA: lewati cache lokal dan
+    // CDN GitHub Pages (max-age 10 menit) supaya data yang baru di-commit langsung terbaca.
+    const bust = this._ghBust;
+    if (!volatile && !bust) {
       const hit = Cache.get(url);
       if (hit) return hit.data;
     }
     try {
-      const fetchUrl = volatile ? `${url}?_=${Date.now()}` : url;
+      const fetchUrl = volatile ? `${url}?_=${Date.now()}` : bust ? `${url}?_=${bust}` : url;
       const r = await fetch(fetchUrl, { signal: AbortSignal.timeout(8000), cache: 'no-store' });
       if (!r.ok) return null;
       const data = await r.json();
@@ -7470,9 +7473,11 @@ const Render = {
           <div class="btn-row">
             <button class="btn btn-primary"   onclick="App.refresh()">↻ Refresh Semua</button>
             <button class="btn btn-secondary" onclick="UI.refreshLive()">↻ Live Only</button>
+            <button class="btn btn-secondary" onclick="UI.triggerDataUpdate()" title="Picu GitHub Actions mengambil data FPL terbaru (maks. 1x per 10 menit)">☁ Update Data di GitHub</button>
             <button class="btn btn-secondary" onclick="UI.clearCache('all')">🗑 Clear All Cache</button>
           </div>
           <div id="cache-clear-status" class="status-msg" style="margin-top:8px"></div>
+          <div id="gh-update-status" class="status-msg" style="margin-top:4px;font-size:12px"></div>
         </div>
 
         <div class="settings-card">
@@ -8347,6 +8352,104 @@ const UI = {
     this.updateCacheStats();
     const el = document.getElementById('cache-clear-status');
     if (el) { el.textContent = `✓ ${n} cache entries dihapus.`; el.className = 'status-msg ok'; setTimeout(()=>el.textContent='',3000); }
+  },
+
+  // ── Update data di GitHub (tombol ☁) ──
+  // Minta worker memicu workflow fetch-fpl, tunggu run selesai, tunggu GitHub
+  // Pages menyajikan all.json baru, lalu muat ulang data. Token GitHub hanya ada
+  // di worker; jeda tunggu (10 menit) juga diatur worker.
+  _ghUpdateBusy: false,
+
+  _ghUpdateStatus(text, kind = '') {
+    const btn = document.getElementById('gh-update-btn');
+    if (btn) {
+      // Label tetap pendek supaya header ponsel tidak melebar; teks lengkap di title.
+      btn.textContent = this._ghUpdateBusy ? '☁ …' : kind === 'ok' ? '☁ ✓' : kind === 'err' ? '☁ ✕' : '☁ Update';
+      btn.title = text || 'Update data di GitHub: picu pengambilan data FPL terbaru (maks. 1x per 10 menit)';
+      btn.disabled = this._ghUpdateBusy;
+      btn.classList.toggle('is-busy', this._ghUpdateBusy);
+    }
+    const st = document.getElementById('gh-update-status');
+    if (st) {
+      st.textContent = text || '';
+      st.style.color = kind === 'err' ? 'var(--red)' : kind === 'ok' ? 'var(--green)' : 'var(--text2)';
+    }
+  },
+
+  async triggerDataUpdate() {
+    if (this._ghUpdateBusy) return;
+    if (!CFG.workerUrl) { this._ghUpdateStatus('Worker belum diset', 'err'); return; }
+    const base = CFG.workerUrl.replace(/\/$/, '');
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const done = (text, kind) => {
+      this._ghUpdateBusy = false;
+      this._ghUpdateStatus(text, kind);
+      setTimeout(() => { if (!this._ghUpdateBusy) this._ghUpdateStatus(''); }, 8000);
+    };
+
+    this._ghUpdateBusy = true;
+    this._ghUpdateStatus('Memicu…');
+    let since;   // run yang ditunggu harus dibuat setelah waktu ini
+    let run = null;
+    try {
+      const r = await fetch(`${base}/refresh`, { method: 'POST', signal: AbortSignal.timeout(20000) });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 202) {
+        since = Date.parse(j.requested_at || new Date().toISOString()) - 60e3;
+      } else if (r.status === 409 && j.run) {
+        since = Date.parse(j.run.created_at) - 1000;   // ikut menunggu run yang sedang jalan
+      } else if (r.status === 429 && j.run?.status === 'completed' && j.run.conclusion === 'success') {
+        run = j.run;   // data baru sudah di-commit < 10 menit lalu: cukup muat ulang
+      } else {
+        console.log('[GH update]', r.status, j);
+        return done(j.message || `Gagal (HTTP ${r.status})`, 'err');
+      }
+    } catch (e) {
+      return done('Worker tidak terjangkau', 'err');
+    }
+
+    // 1) Tunggu run workflow selesai (biasanya < 1 menit, plus antre).
+    const t0 = Date.now();
+    while (!run && Date.now() - t0 < 6 * 60e3) {
+      await sleep(8000);
+      try {
+        const j = await (await fetch(`${base}/refresh/status`, { signal: AbortSignal.timeout(15000) })).json();
+        const cand = j.run;
+        if (cand && Date.parse(cand.created_at) >= since) {
+          // cancelled = run antre yang digantikan run lain di concurrency group: tunggu berikutnya.
+          if (cand.status === 'completed' && cand.conclusion !== 'cancelled') { run = cand; break; }
+          this._ghUpdateStatus(cand.status === 'queued' ? 'Antre…' : 'Mengambil data…');
+        } else {
+          this._ghUpdateStatus('Menunggu run…');
+        }
+      } catch {}
+    }
+    if (!run) return done('Belum selesai, cek lagi nanti', 'err');
+    if (run.conclusion !== 'success') return done(`Run gagal (${run.conclusion})`, 'err');
+
+    // 2) Tunggu GitHub Pages menyajikan all.json hasil run ini.
+    this._ghUpdateStatus('Menunggu Pages…');
+    const ghBase = CFG.githubDataUrl || Fetch._detectGithubBase();
+    let fresh = !ghBase;   // bukan di Pages (mis. localhost): langsung muat ulang
+    const t1 = Date.now();
+    while (!fresh && Date.now() - t1 < 4 * 60e3) {
+      try {
+        const a = await (await fetch(`${ghBase}all.json?_=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout(15000) })).json();
+        if (Date.parse(a._updated || a.meta?.updated || 0) >= Date.parse(run.created_at)) { fresh = true; break; }
+      } catch {}
+      await sleep(10000);
+    }
+
+    // 3) Muat ulang dengan melewati cache lokal dan CDN.
+    Fetch._ghBust = Date.now();
+    Cache.invalidate(CFG.FPL + 'bootstrap-static/');
+    this._ghUpdateStatus('Memuat ulang…');
+    // Biarkan bust aktif 10 menit: sebagian berkas (snapshots, live-all, …) dimuat
+    // belakangan oleh tab lain, dan CDN Pages bisa masih menyajikan versi lama.
+    clearTimeout(this._ghBustTimer);
+    this._ghBustTimer = setTimeout(() => { Fetch._ghBust = 0; }, 10 * 60e3);
+    try { await App.refresh(); }
+    finally { done(fresh ? 'Data terbaru ✓' : 'Selesai (Pages mungkin masih telat)', fresh ? 'ok' : ''); }
   },
 
   async refreshLive() {

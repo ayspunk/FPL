@@ -7,6 +7,8 @@
  *
  * Pemakaian:  GET https://<worker>/?url=<FPL API url, URL-encoded>
  * Health:     GET https://<worker>/health
+ * Update:     POST https://<worker>/refresh         → picu workflow fetch-fpl (ada jeda tunggu)
+ *             GET  https://<worker>/refresh/status  → status run terakhir
  *
  * Credit: ays
  */
@@ -26,7 +28,7 @@ const FAST_MOVING = ['/live/', '/event-status/', '/my-team/'];
 
 function corsHeaders(origin) {
   const h = {
-    'Access-Control-Allow-Methods': 'GET,OPTIONS',
+    'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin',
@@ -75,20 +77,94 @@ async function isBusy(now) {
   return null;
 }
 
+function ghHeaders(env) {
+  const h = {
+    'Accept': 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'fpl-proxy-worker',
+  };
+  if (env.GH_TOKEN) h['Authorization'] = `Bearer ${env.GH_TOKEN.trim()}`;
+  return h;
+}
+
 async function dispatchWorkflow(env, reason) {
   if (!env.GH_TOKEN) throw new Error('Secret GH_TOKEN belum diset (npx wrangler secret put GH_TOKEN)');
   const r = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/dispatches`, {
     method: 'POST',
-    headers: {
-      'Authorization': `Bearer ${env.GH_TOKEN.trim()}`,
-      'Accept': 'application/vnd.github+json',
-      'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'fpl-proxy-worker',
-    },
+    headers: ghHeaders(env),
     body: JSON.stringify({ ref: GH_REF }),
   });
-  if (r.status !== 204) throw new Error(`GitHub dispatch: HTTP ${r.status} ${await r.text()}`);
-  console.log(`[cron] workflow dipicu (${reason})`);
+  if (r.status !== 204) {
+    const err = new Error(`GitHub dispatch: HTTP ${r.status} ${(await r.text()).slice(0, 200)}`);
+    err.ghStatus = r.status;
+    throw err;
+  }
+  console.log(`[dispatch] workflow dipicu (${reason})`);
+}
+
+// Run terakhir workflow fetch-fpl (repo publik, tapi pakai token kalau ada
+// supaya tidak kena limit 60 req/jam per IP Cloudflare yang dipakai bersama).
+// Memo singkat di memori isolate supaya polling /refresh/status tidak menghabiskan
+// kuota API PAT (Cache API tidak berefek di *.workers.dev).
+let runMemo = { at: 0, run: null };
+async function latestRun(env, maxAgeMs = 5000) {
+  if (Date.now() - runMemo.at < maxAgeMs) return runMemo.run;
+  const r = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/workflows/${GH_WORKFLOW}/runs?per_page=1`, {
+    headers: ghHeaders(env),
+  });
+  if (!r.ok) throw new Error(`GitHub runs: HTTP ${r.status}`);
+  const run = (await r.json()).workflow_runs?.[0];
+  runMemo = { at: Date.now(), run: run ? {
+    id: run.id,
+    event: run.event,
+    status: run.status,            // queued | in_progress | completed | …
+    conclusion: run.conclusion,    // success | failure | … (null saat belum selesai)
+    created_at: run.created_at,
+    updated_at: run.updated_at,
+  } : null };
+  return runMemo.run;
+}
+
+// ── Tombol "Update data" di PWA ────────────────────────────────────────
+// Jeda tunggu supaya tombol publik tidak bisa dipakai membanjiri Actions:
+// tolak bila ada run yang masih antre/berjalan atau run terakhir dibuat < 10 menit lalu.
+// Batas sebenarnya ada di GitHub: concurrency group fetch-fpl = maks. 1 jalan + 1 antre.
+const MANUAL_COOLDOWN_MS = 10 * 60e3;
+// Kunci per isolate (bukan global) untuk menahan klik beruntun sebelum run baru
+// terlihat di API GitHub. Cache API tidak bisa dipakai: no-op di *.workers.dev.
+let lastManualDispatch = 0;
+
+async function onManualRefresh(env, origin) {
+  if (Date.now() - lastManualDispatch < 90e3) {
+    return json({ ok: false, reason: 'cooldown', message: 'Update baru saja dipicu. Tunggu sebentar.' }, 429, origin);
+  }
+  let run;
+  try { run = await latestRun(env, 0); }
+  catch (e) {
+    // Gagal-tertutup: tanpa status run, cooldown tak bisa dicek → jangan dispatch.
+    console.log('[refresh] cek run gagal:', e.message);
+    return json({ ok: false, reason: 'github_unavailable', message: 'Status GitHub tidak terbaca. Coba lagi nanti.' }, 503, origin);
+  }
+  if (run && run.status !== 'completed') {
+    return json({ ok: false, reason: 'running', message: 'Update sedang berjalan.', run }, 409, origin);
+  }
+  if (run) {
+    const age = Date.now() - new Date(run.created_at).getTime();
+    if (age < MANUAL_COOLDOWN_MS) {
+      const wait = Math.ceil((MANUAL_COOLDOWN_MS - age) / 60e3);
+      return json({ ok: false, reason: 'cooldown', message: `Data baru diperbarui. Coba lagi ${wait} menit lagi.`, run }, 429, origin);
+    }
+  }
+  try {
+    await dispatchWorkflow(env, 'tombol PWA');
+  } catch (e) {
+    console.log('[refresh] dispatch gagal:', e.message);
+    // Hanya kode HTTP ke klien (cukup untuk diagnosis token), isi error di log.
+    return json({ ok: false, reason: 'dispatch_failed', message: `Worker gagal memicu GitHub Actions${e.ghStatus ? ` (HTTP ${e.ghStatus})` : ''}.` }, 502, origin);
+  }
+  lastManualDispatch = Date.now();
+  runMemo.at = 0;
+  return json({ ok: true, requested_at: new Date().toISOString() }, 202, origin);
 }
 
 // Dipanggil tiap 30 menit (lihat wrangler.toml). Saat sibuk → picu tiap tick;
@@ -115,11 +191,28 @@ export default {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: corsHeaders(origin) });
     }
-    if (request.method !== 'GET') {
+    if (url.pathname === '/health' && request.method === 'GET') {
+      return json({ ok: true, ts: new Date().toISOString() }, 200, origin);
+    }
+
+    // Endpoint update: origin wajib ada dan dikenal (bukan sekadar "boleh kosong"
+    // seperti proxy), supaya tidak bisa dipanggil sembarangan dari luar browser PWA.
+    if (url.pathname === '/refresh' || url.pathname === '/refresh/status') {
+      if (!origin || !ALLOWED_ORIGINS.includes(origin)) {
+        return json({ error: 'Origin not allowed' }, 403, origin);
+      }
+      if (url.pathname === '/refresh' && request.method === 'POST') {
+        return onManualRefresh(env, origin);
+      }
+      if (url.pathname === '/refresh/status' && request.method === 'GET') {
+        try { return json({ ok: true, run: await latestRun(env) }, 200, origin, { 'Cache-Control': 'no-store' }); }
+        catch (e) { return json({ ok: false, error: e.message }, 502, origin); }
+      }
       return json({ error: 'Method not allowed' }, 405, origin);
     }
-    if (url.pathname === '/health') {
-      return json({ ok: true, ts: new Date().toISOString() }, 200, origin);
+
+    if (request.method !== 'GET') {
+      return json({ error: 'Method not allowed' }, 405, origin);
     }
 
     // Origin tak dikenal: browser akan memblokir responsnya karena header CORS
