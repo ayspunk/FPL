@@ -6422,15 +6422,20 @@ const Render = {
         managers.forEach(m => {
           const p = Store.leaguePicks[m.entryId] || Store.leaguePicks[String(m.entryId)];
           if (!p?.picks) return;
-          const cap = p.picks.find(pk => pk.is_captain);
-          if (!cap) return;
+          const capPick = p.picks.find(pk => pk.is_captain);
+          if (!capPick) return;
+          // Kapten tidak main → FPL memindahkan multiplier ke VC (kapten jadi 0,
+          // VC jadi 2/3). Pakai VC itu supaya poin kapten efektif tidak tercatat 0.
+          const vcPick = p.picks.find(pk => pk.is_vice_captain);
+          const vcTook = capPick.multiplier === 0 && (vcPick?.multiplier || 0) > 1;
+          const cap = vcTook ? vcPick : capPick;
           const basePts = liveP(cap.element);
           const mult = cap.multiplier || 2;
           const effectivePts = basePts * mult;
           capData.push({
             entryId: m.entryId,
             name: mgrName(m.entryId),
-            player: playerName(cap.element),
+            player: playerName(cap.element) + (vcTook ? ' [VC]' : ''),
             elementId: cap.element,
             basePts, mult, effectivePts,
             gwPts: gwData.find(d => d.entryId == m.entryId)?.gwPts || 0,
