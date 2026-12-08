@@ -3308,7 +3308,7 @@ const ManagerModal = {
         <div class="mm-rank${m._pos <= 3 ? ' r' + m._pos : ''}"><small>Posisi</small>#${m._pos}</div>
         <div class="pm-info">
           <div class="pm-name">${H.esc(m.entryName)}${isMe ? ' <span class="pm-mine">Tim saya</span>' : ''}</div>
-          <div class="pm-fullname dim">${H.esc(m.playerName || '')}</div>
+          <div class="pm-fullname dim">${H.esc(m.playerName || '')}${m.playerName ? ' · ' : ''}ID ${id}</div>
           <div class="pm-chips">${chipHtml}</div>
         </div>
       </div>
