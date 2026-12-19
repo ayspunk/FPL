@@ -2471,3 +2471,24 @@ body.pm-lock { overflow: hidden; }
 .lb-handle[data-h="b"] { right: -8px; }
 .lb-handle::after { content: ''; position: absolute; top: 8px; bottom: 8px; left: 4px; width: 6px; border-radius: 3px; background: var(--green); }
 .lb-handle:focus-visible { outline: 2px solid var(--blue); border-radius: 4px; }
+
+/* ── Transfer Planner ── */
+.pl-ctls { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }
+.pl-ctl { display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+.pl-ctl select, .pl-ctl input { background: var(--bg3); color: var(--text); border: 1px solid var(--border2); border-radius: 4px; padding: 6px 8px; font: inherit; font-size: 13px; max-width: 200px; }
+.pl-box { border: 1px solid var(--border2); border-radius: 6px; padding: 10px 12px; margin-bottom: 12px; font-size: 13px; }
+.pl-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 8px; margin: 12px 0; }
+.pl-tab { text-align: left; background: var(--bg2); color: var(--text); border: 1px solid var(--border2); border-radius: 6px; padding: 8px 10px; cursor: pointer; font: inherit; }
+.pl-tab.active { border-color: var(--green); }
+.pl-tab span { display: flex; justify-content: space-between; }
+.pl-tab b { color: var(--green); }
+.pl-tab small { color: var(--text3); }
+.pl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.pl-card { background: var(--bg2); border: 1px solid var(--border2); border-radius: 6px; padding: 10px 12px; font-size: 14px; }
+.pl-gw { display: flex; gap: 6px; margin-bottom: 8px; }
+.pl-gw .mono { margin-left: auto; color: var(--green); }
+.pl-mv { margin-bottom: 4px; }
+.pl-out { color: var(--red); }
+.pl-in { color: var(--green); font-weight: 600; }
+.pl-foot, .pl-card details { font-size: 12px; margin-top: 6px; }
+.pl-card summary { cursor: pointer; color: var(--blue); }

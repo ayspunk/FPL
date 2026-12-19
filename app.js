@@ -205,6 +205,8 @@ const Store = {
   // Sheets (fallback / pre-computed)
   sheetsData:    null,
   setForgetData: null,  // Transfer impact data from transfer-impact.json
+  // Transfer Planner: pilihan pengguna, data tim, dan hasil hitungan terakhir
+  _pl: { n: 5, ft: null, maxHits: 0, minGain: 1, locked: [], chips: {}, done: [], bank: null, show: 0, data: null, key: null, res: null },
   _ts: { outs: [], ins: [], ft: null },  // Transfer simulation state
   _liveAllData: null,  // All past GW live data from live-all.json
   _weightsHistory: null, // Per-GW adaptive weights from weights-history.json
@@ -2170,7 +2172,7 @@ const SUBTABS = {
   fdr:     [{k:'fdr-ovr',l:'OVR Matrix'},{k:'fdr-def',l:'DEF Matrix'},{k:'fdr-atk',l:'ATK Matrix'},{k:'dgwplan',l:'⚡ DGW/BGW'},{k:'season',l:'📅 Season Planner'},{k:'fdrinfo',l:'Team Strength'}],
   epl:     [{k:'table',l:'Klasemen'},{k:'results',l:'⚽ Hasil per GW'}],
   league:  [{k:'rekap',    l:'Rekap'},             {k:'charts',   l:'Grafik'},   {k:'transfer',l:'Transfer & Chips'},{k:'h2h',l:'⚔ Head-to-Head'}],
-  other:   [{k:'mysquad',l:'My Squad'},{k:'myformation',l:'My Formation'},{k:'transfersim',l:'🔄 Transfer Sim'},{k:'chiprec',l:'Chip Recommendation'},{k:'setforget',l:'📊 Transfer Impact'}],
+  other:   [{k:'mysquad',l:'My Squad'},{k:'myformation',l:'My Formation'},{k:'transfersim',l:'🔄 Transfer Sim'},{k:'planner',l:'🗓 Transfer Planner'},{k:'chiprec',l:'Chip Recommendation'},{k:'setforget',l:'📊 Transfer Impact'}],
   settings:[],
 };
 
@@ -3498,7 +3500,7 @@ const Render = {
                  'fdr-ovr':()=>this.fdrMatrix('ovr'), fdrinfo:this.fdrInfo, season:this.seasonPlanner, dgwplan:this.dgwPlanner },
       epl:     { table:this.epl, results:this.eplResults },
       league:  { rekap:this.leagueRekap, charts:this.leagueCharts, transfer:this.leagueTransfer, h2h:this.headToHead },
-      other:   { mysquad:this.otherSquad, myformation:this.myFormation, transfersim:this.transferSim, chiprec:this.otherChip, setforget:this.setAndForget },
+      other:   { mysquad:this.otherSquad, myformation:this.myFormation, transfersim:this.transferSim, planner:this.transferPlanner, chiprec:this.otherChip, setforget:this.setAndForget },
       settings:{ null:this.settings },
     };
     if (!Store.players.length && tab!=='settings') {
@@ -7250,6 +7252,98 @@ const Render = {
       ${candidatesHtml}`;
   },
 
+  // ── Transfer Planner — urutan transfer 3-6 GW (hitungan di planner.js) ──
+  transferPlanner() {
+    const title = '<div class="section-title">🗓 Transfer Planner</div>';
+    if (!CFG.myTeamId) return title + H.info('Masukkan FPL Team ID di Settings.');
+    const gws = (Store._xpts?.gws || []).filter(g => g > Store.currentGW);
+    if (!gws.length || typeof Planner === 'undefined') return title + H.info('Data xPts belum tersedia, jadi rencana belum bisa dihitung.');
+    const S = Store._pl, D = S.data;
+    if (!D || D.tid !== CFG.myTeamId || D.gw !== Store.currentGW) {
+      if (S.error && S.errorFor === CFG.myTeamId + '|' + Store.currentGW) return title + H.info(S.error) + `<div class="btn-row"><button class="btn btn-secondary" onclick="UI.plReload()">↻ Coba lagi</button></div>`;
+      UI.plLoad();
+      return title + H.info('Memuat skuad, riwayat, dan transfer tim Anda…');
+    }
+    const n = Math.min(S.n, gws.length), use = gws.slice(0, n), st = UI.plState();
+    const key = JSON.stringify([use, st, S.maxHits, S.minGain, S.locked, S.chips, Store._xpts.generated]);
+    if (S.key !== key || S.bs !== Store.bootstrap) { S.res = UI.plSolve(use, st); S.key = key; S.bs = Store.bootstrap; S.show = 0; }
+    const R = S.res, els = H._elById.bind(H), esc = H.esc, f1 = v => (+v).toFixed(1), sg = v => (v > 0 ? '+' : '') + f1(v);
+    const nm = id => H.pLink({ id, Player: els(id)?.web_name || '?' }), xp = (id, i) => UI.plXp(id, use[i]);
+    const opt = (v, cur, l) => `<option value="${v}" ${String(v) === String(cur) ? 'selected' : ''}>${l}</option>`;
+    const sel = (l, id, opts, t = '') => `<label class="pl-ctl" title="${t}"><span class="dim">${l}</span><select onchange="UI.plSet('${id}',this.value)">${opts}</select></label>`;
+
+    const controls = `<div class="pl-ctls">
+      ${sel('Rentang', 'n', [3,4,5,6].filter(v => v <= gws.length || v === 3).map(v => opt(v, S.n, v + ' GW')).join(''))}
+      ${sel(`FT GW${use[0]}`, 'ft', opt('', S.ft ?? '', `Otomatis (${D.ft})`) + [0,1,2,3,4,5].map(v => opt(v, S.ft ?? '', v)).join(''), 'Free transfer sebelum transfer yang sudah Anda lakukan')}
+      ${sel('Hit per GW', 'maxHits', [[0,'Tanpa hit'],[1,'Maks. −4'],[2,'Maks. −8']].map(([v, l]) => opt(v, S.maxHits, l)).join(''))}
+      ${sel('Untung minimal', 'minGain', [0,1,2,3].map(v => opt(v, S.minGain, v + ' poin')).join(''), 'Transfer hanya disarankan bila menambah lebih dari ini selama rentang rencana')}
+      ${use.map(g => sel(`Chip GW${g}`, 'chip' + g, [['','–'],['bboost','💺 BB'],['3xc','👑 TC']].filter(([v]) => !v || UI.plChipWindow(v, g)).map(([v, l]) => opt(v, S.chips[g] || '', l)).join(''))).join('')}
+    </div>`;
+
+    // Transfer yang sudah dilakukan: FPL baru menampilkannya setelah deadline
+    const pos = {1:'GK',2:'DEF',3:'MID',4:'FWD'}, byName = (a, b) => a.web_name.localeCompare(b.web_name);
+    const outEl = st.squad.includes(S.outSel) ? els(S.outSel) : null;
+    const doneHtml = `<div class="pl-box"><b>Transfer GW${use[0]} yang sudah Anda lakukan</b>
+      <span class="dim">FPL baru menampilkannya setelah deadline, jadi masukkan di sini.</span>
+      ${S.done.map((d, i) => `<div>${nm(d.out)} → ${nm(d.in)} <button class="btn btn-sm btn-secondary" onclick="UI.plUndo(${i})">✕</button></div>`).join('')}
+      <div class="pl-ctls" style="margin:8px 0 0">
+        <label class="pl-ctl"><span class="dim">Keluar</span><select onchange="UI.plOut(+this.value)"><option value="">Pilih pemain</option>
+          ${st.squad.map(els).sort((a, b) => a.element_type - b.element_type || byName(a, b)).map(e => opt(e.id, outEl?.id, `${pos[e.element_type]} ${esc(e.web_name)}`)).join('')}</select></label>
+        ${outEl ? `<label class="pl-ctl"><span class="dim">Masuk</span><select onchange="UI.plDone(${outEl.id},+this.value)"><option value="">Pilih pemain</option>
+          ${Store.bootstrap.elements.filter(e => e.element_type === outEl.element_type && e.status !== 'u' && !st.squad.includes(e.id)
+              && st.squad.filter(id => id !== outEl.id && els(id).team === e.team).length < 3).sort(byName)
+            .map(e => opt(e.id, '', `${esc(e.web_name)} £${(e.now_cost/10).toFixed(1)}`)).join('')}</select></label>` : ''}
+        <label class="pl-ctl" title="Isi bila bank di sini berbeda dari situs FPL, misalnya karena harga sudah berubah sejak Anda bertransfer"><span class="dim">Bank sekarang (£m)</span>
+          <input type="number" step="0.1" min="0" style="width:90px" value="${S.bank != null ? (S.bank/10).toFixed(1) : ''}" placeholder="${(st.bank/10).toFixed(1)}" onchange="UI.plBank(this.value)"></label>
+      </div></div>`;
+
+    const info = `<div class="dim" style="font-size:12px;margin-bottom:10px">Titik awal: bank £${(st.bank/10).toFixed(1)}m · ${st.ft} FT tersisa${D.fh ? ' · skuad sebelum Free Hit' : ''}.
+      Harga jual dihitung dari riwayat transfer Anda; harga pemain dianggap tetap.</div>`;
+    const bad = st.bank < 0 ? H.error('Bank negatif setelah transfer yang Anda masukkan. Periksa daftarnya, atau isi "Bank sekarang" sesuai situs FPL.') : '';
+    if (!R) return title + controls + doneHtml + (bad || H.error('Rencana tidak bisa dihitung untuk skuad ini.'));
+
+    const P = R.plans[S.show] || R.plans[0], base = R.hold.pts;
+    const tabs = R.plans.map((p, i) => {
+      const g = p.plan[0], l = g.out.length ? g.out.map((o, k) => `${esc(els(o).web_name)} → ${esc(els(g.in[k]).web_name)}`).join(', ') : g.ft ? 'Simpan FT' : 'Tidak ada transfer';
+      return `<button class="pl-tab${p === P ? ' active' : ''}" onclick="Store._pl.show=${i};Nav.goSubtab('other','planner')">
+        <span>${i ? 'Alternatif ' + i : '★ Terbaik'} <b>${sg(p.pts - base)}</b></span><small>GW${use[0]}: ${l}</small></button>`;
+    }).join('');
+    const cards = P.plan.map((g, i) => {
+      const mv = g.out.map((o, k) => {
+        const d = use.slice(i).reduce((s, gw) => s + UI.plXp(g.in[k], gw) - UI.plXp(o, gw), 0);
+        return `<div class="pl-mv"><span class="pl-out">${nm(o)}</span> → <span class="pl-in">${nm(g.in[k])}</span>
+          <span class="dim mono" title="Selisih xPts sampai akhir rencana">${sg(d)}</span></div>`;
+      }).join('');
+      const chip = S.chips[use[i]];
+      return `<div class="pl-card">
+        <div class="pl-gw"><b>GW${use[i]}</b>${chip ? ` ${chip === 'bboost' ? '💺 BB' : '👑 TC'}` : ''}<span class="mono">${f1(g.pts - 4 * g.hits)} xPts</span></div>
+        ${mv || `<div class="dim">${g.ft ? 'Simpan free transfer' : 'Tidak ada transfer'}</div>`}
+        ${g.hits ? `<div style="color:var(--red)">Hit −${4 * g.hits}</div>` : ''}
+        <div class="dim pl-foot">👑 ${nm(g.cap)} ${f1(xp(g.cap, i))} · bank £${(g.bank/10).toFixed(1)}m · FT ${g.ft} → ${Math.max(0, g.ft - g.in.length)}</div>
+        <details><summary>Susunan</summary><div>${g.xi.map(id => `${nm(id)} <span class="mono dim">${f1(xp(id, i))}</span>`).join(', ')}</div>
+          <div class="dim">Bench: ${g.bench.map(id => `${nm(id)} ${f1(xp(id, i))}`).join(', ')}</div></details>
+      </div>`;
+    }).join('');
+    const squad = st.squad.map(els).sort((a, b) => a.element_type - b.element_type || byName(a, b)).map(e => {
+      const on = S.locked.includes(e.id);
+      return `<button class="filter-btn ${on ? 'active' : ''}" aria-pressed="${on}" onclick="UI.plLock(${e.id})">${on ? '🔒 ' : ''}${esc(e.web_name)}</button>`;
+    }).join('');
+    return `${title}
+      ${H.info('Mencari urutan transfer dengan total xPts tertinggi, termasuk kapten, sisa FT, batas 3 pemain per klub, dan hit −4. Rencana adalah perkiraan: hitung ulang tiap GW sebelum deadline.')}
+      ${controls}${doneHtml}${bad}${info}
+      <div class="stat-strip">
+        <div class="stat-box"><div class="stat-label">Tanpa Transfer</div><div class="stat-val dim">${f1(base)}</div></div>
+        <div class="stat-box"><div class="stat-label">Rencana Ini</div><div class="stat-val">${f1(P.pts)}</div></div>
+        <div class="stat-box"><div class="stat-label">Selisih ${n} GW</div><div class="stat-val" style="color:${P.pts > base ? 'var(--green)' : 'var(--text3)'}">${sg(P.pts - base)}</div></div>
+        <div class="stat-box"><div class="stat-label">Transfer / Hit</div><div class="stat-val">${P.moves} / ${P.hits ? '−' + 4 * P.hits : 0}</div></div>
+      </div>
+      <div class="pl-tabs">${tabs}</div>
+      <div class="pl-cards">${cards}</div>
+      <div class="section-title" style="margin-top:20px">Kunci pemain yang tidak ingin dijual</div>
+      <div class="filters">${squad}</div>
+      <div class="info-box" style="margin-top:12px;font-size:12px">Angka di samping tiap transfer adalah selisih xPts kedua pemain; dampaknya ke tim lebih kecil bila salah satunya di bench. Selisih rencana di bawah 2-3 poin praktis setara, jadi pilih sesuai pertimbangan Anda. Wildcard dan Free Hit belum didukung.</div>`;
+  },
+
   // ── Chip Recommendation ────────────────────────────────
   otherChip() {
     // Try sheets first
@@ -9293,6 +9387,108 @@ const UI = {
   tsReset() {
     Store._ts = { outs: [], ins: [], ft: Store._ts.ft };
     Nav.goSubtab('other', 'transfersim');
+  },
+
+  // ── Transfer Planner ──
+  _plKey() { return `fplPlanner_${CFG.myTeamId}_${Store.currentGW}`; },
+  _plRender() {
+    const { done, locked, bank } = Store._pl;
+    try { localStorage.setItem(this._plKey(), JSON.stringify({ done, locked, bank })); } catch {}
+    Nav.goSubtab('other', 'planner');
+  },
+  plReload() { Store._pl.error = null; Store._pl.data = null; Nav.goSubtab('other', 'planner'); },
+  async plLoad() {
+    const S = Store._pl, tid = CFG.myTeamId, gw = Store.currentGW;
+    if (S.loading) return;
+    S.loading = true; S.error = null;
+    try {
+      let [hist, transfers, last] = await Promise.all([Fetch.managerHistory(tid), Fetch.managerTransfers(tid), Fetch.managerPicks(tid, gw)]);
+      // Cache riwayat lebih panjang daripada cache skuad: pastikan keduanya dari GW yang sama
+      const sync = h => h?.current?.length && h.current[h.current.length - 1].event === gw;
+      if (!sync(hist)) {
+        [hist, transfers] = await Promise.all([Fetch.fpl(`entry/${tid}/history/`, true), Fetch.fpl(`entry/${tid}/transfers/`, true)]);
+        if (!sync(hist)) throw new Error('riwayat belum memuat GW' + gw);
+      }
+      let picks = last;
+      const fhGW = (hist?.chips || []).filter(c => c.name === 'freehit').map(c => c.event);
+      // Setelah Free Hit, skuad & bank kembali ke keadaan GW sebelumnya
+      const fh = fhGW.includes(gw);
+      if (fh) picks = await Fetch.managerPicks(tid, gw - 1);
+      if (picks?.picks?.length !== 15 || !hist?.current || !Array.isArray(transfers)) throw new Error('data tidak lengkap');
+      const els = Object.fromEntries(Store.bootstrap.elements.map(e => [e.id, e]));
+      const ids = picks.picks.map(p => p.element);
+      if (ids.some(id => !els[id])) throw new Error('pemain tidak dikenal');
+      const maxFT = (Store.bootstrap.game_settings?.max_extra_free_transfers ?? 4) + 1;
+      S.data = { tid, gw, ids, bank: picks.entry_history.bank, buy: Planner.buyPrices(ids, transfers, els, fhGW), ft: Planner.freeTransfers(hist, maxFT), maxFT, fh, used: hist.chips || [] };
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(this._plKey()) || '{}') || {}; } catch {}
+      // Transfer yang sudah dicatat hanya berlaku untuk GW ini; yang tidak cocok lagi dibuang
+      const sq = new Set(ids);
+      S.done = (Array.isArray(saved.done) ? saved.done : []).filter(d => els[d?.in] && d.sell > 0 && d.cost > 0 && sq.has(d.out) && !sq.has(d.in) && sq.delete(d.out) && sq.add(d.in));
+      S.locked = (Array.isArray(saved.locked) ? saved.locked : []).filter(id => sq.has(id));
+      S.bank = Number.isFinite(saved.bank) ? saved.bank : null;
+      S.ft = null; S.outSel = null; S.chips = {};
+    } catch (e) {
+      console.log('[Planner] gagal memuat:', e.message);
+      S.errorFor = tid + '|' + gw;
+      S.error = 'Skuad atau riwayat tim Anda gagal dimuat dari FPL. Coba lagi sebentar.';
+    } finally { S.loading = false; }
+    if (Nav.current === 'other' && Store.subtab.other === 'planner') Nav.goSubtab('other', 'planner');
+  },
+  // Keadaan awal setelah transfer yang sudah dilakukan pengguna
+  plState() {
+    const S = Store._pl, D = S.data, squad = [...D.ids], buy = { ...D.buy };
+    let bank = D.bank;
+    S.done.forEach(d => {
+      // Harga saat dicatat, bukan harga sekarang: transfer itu sudah terjadi
+      bank += d.sell - d.cost;
+      squad[squad.indexOf(d.out)] = d.in;
+      buy[d.in] = d.cost;
+    });
+    return { squad, buy, bank: S.bank ?? bank, ft: Math.max(0, (S.ft ?? D.ft) - S.done.length) };
+  },
+  plXp(id, gw) { return Store._xpts.players[id]?.xp[Store._xpts.gws.indexOf(gw)] || 0; },
+  plSolve(gws, st) {
+    if (st.bank < 0) return null;
+    const S = Store._pl, own = new Set(st.squad);
+    const players = Store.bootstrap.elements.filter(e => e.element_type <= 4 && (own.has(e.id) || (e.status !== 'u' && Store._xpts.players[e.id])))
+      .map(e => ({ id: e.id, pos: e.element_type, team: e.team, price: e.now_cost, xp: gws.map(g => this.plXp(e.id, g)) }));
+    try {
+      return Planner.solve({ players, ...st, chips: gws.map(g => S.chips[g]), maxFT: S.data.maxFT, maxHits: S.maxHits, minGain: S.minGain, locked: S.locked });
+    } catch (e) { console.warn('[Planner]', e); return null; }
+  },
+  plSet(k, v) {
+    const S = Store._pl;
+    if (k.startsWith('chip')) {
+      const g = +k.slice(4), w = v && this.plChipWindow(v, g);
+      // Satu chip hanya sekali per paruh musim: pilihan lama di paruh yang sama dilepas
+      if (w) Object.keys(S.chips).forEach(x => { if (S.chips[x] === v && +x >= w.start_event && +x <= w.stop_event) delete S.chips[x]; });
+      if (v) S.chips[g] = v; else delete S.chips[g];
+    }
+    else S[k] = v === '' ? null : +v;
+    this._plRender();
+  },
+  plLock(id) { const l = Store._pl.locked, i = l.indexOf(id); if (i < 0) l.push(id); else l.splice(i, 1); this._plRender(); },
+  // Periode berlakunya chip di GW itu, atau null bila sudah terpakai
+  plChipWindow(name, gw) {
+    const w = (Store.bootstrap.chips || []).find(c => c.name === name && gw >= c.start_event && gw <= c.stop_event);
+    return w && !Store._pl.data.used.some(c => c.name === name && c.event >= w.start_event && c.event <= w.stop_event) ? w : null;
+  },
+  plBank(v) { const x = Math.round(parseFloat(v) * 10); Store._pl.bank = Number.isFinite(x) && x >= 0 ? x : null; this._plRender(); },
+  plOut(id) { Store._pl.outSel = id || null; this._plRender(); },
+  plDone(out, inn) {
+    if (!inn) return;
+    const S = Store._pl, st = this.plState();
+    S.done.push({ out, in: inn, sell: Planner.sellPrice(H._elById(out).now_cost, st.buy[out]), cost: H._elById(inn).now_cost });
+    S.outSel = null; S.bank = null;
+    this._plRender();
+  },
+  // Transfer berikutnya bisa bergantung pada yang dihapus, jadi sisanya ikut dibuang bila tidak cocok
+  plUndo(i) {
+    const S = Store._pl, sq = new Set(S.data.ids);
+    S.done.splice(i, 1); S.bank = null;
+    S.done = S.done.filter(d => sq.has(d.out) && !sq.has(d.in) && sq.delete(d.out) && sq.add(d.in));
+    this._plRender();
   },
 
   // ── WhatsApp Reminder ──
