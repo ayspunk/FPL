@@ -38,6 +38,8 @@ const DATA_ASSETS = [
   '/FPL/data/snapshots.json',
   '/FPL/data/live-all.json',
   '/FPL/data/weights-history.json',
+  '/FPL/data/xpts.json',
+  '/FPL/data/xpts-history.json',
 ];
 
 // Install: cache core assets

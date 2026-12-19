@@ -32,6 +32,11 @@ jobs:
       - name: Fetch FPL data
         run: node scripts/fetch-fpl.js
 
+      # Gagal hitung xPts tidak boleh menahan pembaruan data lainnya
+      - name: Compute xPts
+        continue-on-error: true
+        run: node scripts/xpts.js
+
       - name: Save lineup recommendation
         run: node scripts/save-recommendation.js
 

@@ -28,6 +28,8 @@ if (!next) { console.log('Tidak ada GW depan — lewati'); process.exit(0); }
 Store.bootstrap = bs; Store.fixtures = fixtures;
 Store.currentGW = cur ? cur.id : next.id - 1;
 Store.targetGW = 0;
+// Skor xPts bila tersedia; kalau tidak, applyScores kembali ke bobot kriteria.
+try { Store._xpts = rd('xpts.json'); } catch { console.log('xpts.json belum ada — memakai bobot kriteria'); }
 const { players } = Process.fromBootstrap(bs, fixtures, null);
 Store.players = players;
 Process.applyScores(players);
@@ -36,7 +38,7 @@ if (!fm) { console.log('Formasi kosong — lewati'); process.exit(0); }
 
 const pick = p => ({ id: p.id, name: p.Player, pos: p.Position, team: p.Team, opp: p.opponent || null, score: p.GWScore, price: p.Price });
 const rec = {
-  formation: fm.name, total: fm.total, deadline: next.deadline_time, savedAt: new Date().toISOString(),
+  model: Store.usingXpts ? 'xpts' : 'weights', formation: fm.name, total: fm.total, deadline: next.deadline_time, savedAt: new Date().toISOString(),
   captain: fm.cap ? fm.cap.id : null, vice: fm.vc ? fm.vc.id : null,
   xi: fm.all.map(pick), bench: (fm.bench || []).map(pick),
   formations: Store.formations.map(f => ({ name: f.name, total: f.total, rank: f.rank })),

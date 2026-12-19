@@ -215,9 +215,13 @@ const Store = {
   targetGW:      0,     // 0 = auto (next GW), otherwise user-selected GW
   fdrHorizon:    3,     // number of GWs ahead for FDR multi-GW (1-8)
   seasonPlannerType: 'def', // 'def' | 'atk' | 'ovr'
-  optimizeLookback: 5, // GWs to look back for optimizer
+  optimizeLookback: 5, // GWs to look back for optimizer (bila rentang belum dipilih)
+  optimizeRange: null, // [GW awal, GW akhir] pilihan timeline Lookback; null = N GW terakhir
   dataSource:    null,   // 'fpl' | 'sheets' | null
   gwWeights:     JSON.parse(JSON.stringify(CFG.GW_WEIGHTS)),
+  scoreModel:    'xpts',  // 'xpts' = model xPts (data/xpts.json) | 'weights' = bobot kriteria manual
+  _xpts:         null,    // prediksi GW depan: {gws:[..], players:{id:{xp:[..],xm,p60,b}}}
+  _xptsHist:     null,    // prediksi GW lampau (walk-forward): {gw:{id:xp}}
   activeGW:      null,    // active criteria keys for lineup (loaded from localStorage)
   activeScout:   null,    // active criteria keys for scout
   scoutWeights:  null,   // initialized in UI.loadSettings
@@ -937,7 +941,8 @@ const Process = {
   },
 
   // Uji satu GW lampau dengan mesin skor & pemilih formasi yang sama dengan GW Recommendation.
-  backtestGW(gw, weights) {
+  // scoreOf: fungsi pemain → skor (bobot manual atau xPts).
+  backtestGW(gw, scoreOf) {
     const snap = Store._snapshotsData?.[gw - 1], live = Store._liveAllData?.[gw];
     if (!snap || !live?.length) return null;
     const h = this.historicalInputs(Store.bootstrap, Store.fixtures, gw, snap, Store._liveAllData[gw - 1]);
@@ -947,7 +952,7 @@ const Process = {
       Store.targetGW = gw;
       players = this.fromBootstrap(h.bs, h.fixtures, null).players;
     } finally { Object.assign(Store, keep); }
-    players.forEach(p => { p.GWScore = this.calcGWScore(p, weights); });
+    players.forEach(p => { p.GWScore = scoreOf(p); });
     const minMin = this.minMinutesFilter(players);
     const pool   = players.filter(p => p.minutes >= minMin);
     const act = {};
@@ -1070,7 +1075,9 @@ const Process = {
     // - Fixture criteria (fdr_short, home, dgw_blank): full season — DGW/BGW events are rare,
     //   a short window may contain zero DGW GWs → zero variance → Pearson r undefined.
     // - Snapshot/performance criteria: user's lookback window — captures current form.
-    const gwsToUse    = validGWs.slice(-Math.max(1, lookback)); // recent window for perf criteria
+    const rg          = Store.optimizeRange;
+    const inRange     = rg ? validGWs.filter(g => g >= rg[0] && g <= rg[1]) : [];
+    const gwsToUse    = inRange.length ? inRange : validGWs.slice(-Math.max(1, lookback)); // window for perf criteria
     const recentGWSet = new Set(gwsToUse);                      // O(1) lookup
 
     // Accumulators: sum of Pearson r across GWs
@@ -1531,6 +1538,9 @@ const Process = {
         });
       }
     }
+    // Semua GW yang sudah dimulai tetap punya baris walau tanpa transfer. GW1 tidak pernah
+    // punya transfer, tetapi chip (BB/TC) sudah bisa dipakai.
+    for (let g = 1; g <= (Number(Store.currentGW) || 0); g++) allGWs.add(g);
     const gwLabels = [...allGWs].sort((a,b) => a - b);
 
     const rows = gwLabels.map(gw => {
@@ -1572,7 +1582,7 @@ const Process = {
                  : pick.is_vice_captain ? 'Vice Captain'
                  : pick.position <= 11 ? 'Starting XI' : 'Bench';
       // Find GWScore from scored players
-      const scored = Store.scoredPlayers.find(p=>p.id===pick.element);
+      const scored = (Store.players || []).find(p=>p.id===pick.element);
       return {
         id:         pick.element,
         squad_role: role,
@@ -1626,16 +1636,38 @@ const Process = {
     return +total.toFixed(2);
   },
 
+  // Prediksi xPts untuk satu GW → fungsi (pemain → poin), atau null bila datanya tidak ada.
+  // Data yang hanya memuat sebagian pemain (mis. awal musim) dianggap tidak ada.
+  xptsFor(gw) {
+    const enough = m => m && Object.keys(m).length >= 200;
+    if (gw > 0 && gw <= Store.currentGW) {
+      const m = Store._xptsHist?.[gw];
+      return enough(m) ? p => m[p.id] || 0 : null;
+    }
+    const x = Store._xpts, i = x?.gws ? x.gws.indexOf(gw) : -1;
+    return i >= 0 && enough(x.players) ? p => x.players[p.id]?.xp[i] || 0 : null;
+  },
+  targetGWNum() {
+    return Store.targetGW || Store.bootstrap?.events?.find(e => e.is_next)?.id || Store.currentGW + 1;
+  },
+
   applyScores(players) {
+    const xp = Store.scoreModel === 'xpts' ? this.xptsFor(this.targetGWNum()) : null;
+    Store.usingXpts = !!xp;
     // In backtest mode with adaptive weights: use those instead of manual weights
     let weights = Store.gwWeights;
-    if (Store._backtestAdaptiveWeights && Store.targetGW > 0 && Store.targetGW <= Store.currentGW) {
+    if (!xp && Store._backtestAdaptiveWeights && Store.targetGW > 0 && Store.targetGW <= Store.currentGW) {
       weights = Process._transposeAdaptiveWeights(Store._backtestAdaptiveWeights);
       Store._activeBacktestWeights = weights; // Store for display
     } else {
       Store._activeBacktestWeights = null;
     }
-    players.forEach(p => { p.GWScore = +Process.calcGWScore(p, weights); });
+    players.forEach(p => { p.GWScore = xp ? xp(p) : +Process.calcGWScore(p, weights); });
+    // Skor skuad harus selalu dari GW & model yang sama dengan daftar kandidat.
+    if (Store.mySquadData?.length) {
+      const by = new Map(players.map(p => [p.id, p.GWScore]));
+      Store.mySquadData.forEach(p => { p.GWScore = p.ScoutScore = by.get(p.id) || 0; });
+    }
     Store.scoredPlayers = players.filter(p => p.minutes >= this.minMinutesFilter(players));
     Store.formations    = this.rankFormations(this.buildAllFormations(Store.scoredPlayers));
   },
@@ -1751,7 +1783,7 @@ const Process = {
 
     const total= +all.reduce((s,p)=>s+(p.GWScore||0),0).toFixed(2);
     // DGW players get a 1.5× bonus for captaincy: they play twice so expected pts are ~double
-    const capSortScore = p => (p.GWScore || 0) * (p.isDGW ? 1.5 : 1);
+    const capSortScore = p => (p.GWScore || 0) * (p.isDGW && !Store.usingXpts ? 1.5 : 1);
     const field= [...defP,...midP,...fwdP].sort((a,b)=>capSortScore(b)-capSortScore(a));
     const cap  = field[0]||null;
     const vc   = field[1]||null;
@@ -2133,7 +2165,7 @@ const Process = {
 // 5. NAVIGATION
 // ═══════════════════════════════════════════════════════
 const SUBTABS = {
-  lineup:  [{k:'gwrec',l:'GW Recommendation'},{k:'gweval',l:'Evaluasi Poin'},{k:'gwscoring',l:'GW Scoring'},{k:'wlineup',l:'WLineUp'},{k:'optimize',l:'⚡ Optimize'},{k:'knapsack',l:'🎒 Best XV'},{k:'backtest',l:'📊 Backtest Report'}],
+  lineup:  [{k:'gwrec',l:'GW Recommendation'},{k:'gweval',l:'Evaluasi Poin'},{k:'xpts',l:'📈 xPts'},{k:'gwscoring',l:'GW Scoring'},{k:'wlineup',l:'WLineUp'},{k:'optimize',l:'⚡ Optimize'},{k:'knapsack',l:'🎒 Best XV'},{k:'backtest',l:'📊 Backtest Report'}],
   scout:   [{k:'sscoring', l:'Scout Scoring'},{k:'srec',l:'Scout Recommendation'},{k:'swt',l:'Scout Weights'},{k:'soptimize',l:'⚡ Optimize'},{k:'price',l:'💰 Price Change'},{k:'diff',l:'🔮 Differentials'},{k:'captain',l:'👑 Captain Sim'}],
   fdr:     [{k:'fdr-ovr',l:'OVR Matrix'},{k:'fdr-def',l:'DEF Matrix'},{k:'fdr-atk',l:'ATK Matrix'},{k:'dgwplan',l:'⚡ DGW/BGW'},{k:'season',l:'📅 Season Planner'},{k:'fdrinfo',l:'Team Strength'}],
   epl:     [{k:'table',l:'Klasemen'},{k:'results',l:'⚽ Hasil per GW'}],
@@ -2264,8 +2296,21 @@ const H = {
   error:  msg => `<div class="error-box">⚠ ${msg}</div>`,
   info:   msg => `<div class="info-box">ℹ ${msg}</div>`,
 
+  // Skor GW: xPts berskala poin (jarang di atas 6), bobot manual berskala 0-10.
+  gwClass: s => !Store.usingXpts ? H.scoreClass(s) : +s>=4.5?'s-hi':+s>=3?'s-mid':+s>=1?'s-lo':'s-null',
+  modelBadge() {
+    const gw = Process.targetGWNum();
+    const txt = Store.usingXpts ? `📈 Skor = <b>xPts GW${gw}</b> (perkiraan poin FPL)`
+      : Store.scoreModel === 'xpts' ? `⚠ xPts belum tersedia untuk GW${gw}, memakai <b>bobot kriteria</b>`
+      : '⚖ Skor = <b>bobot kriteria</b> (skala 0-10)';
+    const other = Store.scoreModel === 'xpts' ? 'weights' : 'xpts';
+    return `<div class="info-box" style="margin-bottom:10px;font-size:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span>${txt}</span>
+      <button class="btn btn-sm btn-secondary" onclick="UI.setScoreModel('${other}')">Ganti ke ${other === 'xpts' ? 'xPts' : 'bobot'}</button>
+    </div>`;
+  },
   scoreClass: s => +s>=6?'s-hi':+s>=4?'s-mid':+s>=1?'s-lo':'s-null',
-  scoreColor: s => +s>=6?'var(--green)':+s>=4?'var(--gold)':'var(--orange)',
+  scoreColor: s => Store.usingXpts ? (+s>=4.5?'var(--green)':+s>=3?'var(--gold)':'var(--orange)') : +s>=6?'var(--green)':+s>=4?'var(--gold)':'var(--orange)',
 
   gwTargetBanner() {
     if (!Store.targetGW || Store.targetGW <= 0) return '';
@@ -2273,7 +2318,7 @@ const H = {
     const cur = Store.currentGW || 0;
     if (gw <= cur) {
       const hasSnap = !!Store._snapshotsData?.[gw-1];
-      const hasAdaptW = !!Store._backtestAdaptiveWeights;
+      const hasAdaptW = !!Store._activeBacktestWeights;
       let statusParts = [];
       if (hasSnap) statusParts.push(`<span style="color:var(--green)">✓ Data historis GW${gw-1}</span>`);
       else if (gw === 1) statusParts.push('<span style="color:var(--red)">⚠ Belum ada data sebelum GW1</span>, skor memakai statistik saat ini');
@@ -2725,7 +2770,7 @@ const PlayerModal = {
         : `${scored.isHome ? '🏠' : '✈'} ${H.esc(scored.opponent || '?')}${scored.isDGW ? ' <span style="color:var(--blue)">(DGW)</span>' : ''}`;
       model = `<div class="pm-sec-title">Model Aplikasi</div>
         <div class="pm-model">
-          <div><span class="pm-stat-l">GWScore</span><div class="mono ${H.scoreClass(scored.GWScore)}" style="font-size:22px;font-weight:800">${n(scored.GWScore)}</div></div>
+          <div><span class="pm-stat-l">GWScore</span><div class="mono ${H.gwClass(scored.GWScore)}" style="font-size:22px;font-weight:800">${n(scored.GWScore)}</div></div>
           <div><span class="pm-stat-l">Lawan berikut</span><div style="font-size:14px;font-weight:600">${opp}</div></div>
           <div><span class="pm-stat-l">FDR</span><div><span class="pm-fdr ${H.fdrClass(scored.FDR_next)}">${n(scored.FDR_next, 1)}</span></div></div>
         </div>`;
@@ -3447,7 +3492,7 @@ const Render = {
     const el = document.getElementById(`content-${tab}`);
     if (!el) return;
     const map = {
-      lineup:  { gwrec:this.lineupRec, gweval:this.lineupEval, gwscoring:this.lineupScoring, wlineup:this.lineupWLineup, optimize:this.lineupOptimize, knapsack:this.lineupKnapsack, backtest:this.backtestReport },
+      lineup:  { gwrec:this.lineupRec, gweval:this.lineupEval, xpts:this.lineupXpts, gwscoring:this.lineupScoring, wlineup:this.lineupWLineup, optimize:this.lineupOptimize, knapsack:this.lineupKnapsack, backtest:this.backtestReport },
       scout:   { sscoring:this.scoutScoring, srec:this.scoutRec, swt:this.scoutWeight, soptimize:this.scoutOptimize, price:this.pricePredictor, diff:this.differentialFinder, captain:this.captainSimulator },
       fdr:     { 'fdr-def':()=>this.fdrMatrix('def'), 'fdr-atk':()=>this.fdrMatrix('atk'),
                  'fdr-ovr':()=>this.fdrMatrix('ovr'), fdrinfo:this.fdrInfo, season:this.seasonPlanner, dgwplan:this.dgwPlanner },
@@ -3483,7 +3528,7 @@ const Render = {
 
   // ── WLineUp ────────────────────────────────────────────
   lineupWLineup() {
-    let html = this._criteriaWeightPanel('gw', Store.gwWeights, 'GW Scoring Weights — WLineUp',
+    let html = H.modelBadge() + (Store.usingXpts ? H.info('Bobot di bawah baru berpengaruh bila model skor diganti ke bobot.') : '') + this._criteriaWeightPanel('gw', Store.gwWeights, 'GW Scoring Weights — WLineUp',
       'Edit bobot kemudian klik <b>Apply</b>. Tambahkan kriteria dari katalog di bawah.');
 
     // Show adaptive weights comparison when in backtest mode
@@ -3574,7 +3619,7 @@ const Render = {
         <td>${H.posPill(p.Position)}</td>
         <td style="font-weight:${isCap?800:600}">${H.pLink(p)}${badge}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
-        <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
         <td class="mono r" style="color:var(--blue)">${lpStr}</td>
         <td class="mono dim r">${avgStr}</td>
         <td class="mono dim r">${consStr}</td>
@@ -3764,9 +3809,23 @@ const Render = {
     const gwNums = Object.keys(snaps).map(Number).filter(g => g > 1 && liveAll[g]?.length).sort((a,b)=>a-b);
     if (!gwNums.length) return H.info('Tidak ada GW dengan data snapshot + live.');
 
-    // Model yang diuji = GW Scoring dengan bobot manual yang sedang dipakai.
-    const gwMetrics = gwNums.map(g => Process.backtestGW(g, Store.gwWeights)).filter(Boolean);
-    const untested  = Process.untestedCriteria(Store.gwWeights).map(k => CRITERIA_MAP[k].label);
+    // Kedua model diuji dengan pemain, batas menit, dan pemilih formasi yang sama.
+    const byWeights = gwNums.map(g => Process.backtestGW(g, p => Process.calcGWScore(p, Store.gwWeights))).filter(Boolean);
+    const byXpts    = gwNums.map(g => { const f = Process.xptsFor(g); return f && Process.backtestGW(g, f); }).filter(Boolean);
+    const isX       = Store.scoreModel === 'xpts' && byXpts.length > 0;
+    const gwMetrics = isX ? byXpts : byWeights;
+    const modelName = isX ? 'model xPts' : 'GW Scoring dengan bobot Anda saat ini';
+    const untested  = isX ? [] : Process.untestedCriteria(Store.gwWeights).map(k => CRITERIA_MAP[k].label);
+    // Perbandingan hanya di GW yang dimiliki keduanya
+    const both = byXpts.filter(m => byWeights.some(w => w.gw === m.gw)).map(m => m.gw);
+    const cmpRow = (l, ms, on) => {
+      const r = ms.filter(m => both.includes(m.gw)), av = k => r.reduce((s, m) => s + m[k], 0) / r.length;
+      return `<tr style="${on ? 'font-weight:700' : ''}"><td>${l}${on ? ' (aktif)' : ''}</td><td class="mono r">${av('xiPts').toFixed(1)}</td><td class="mono r">${av('spearman').toFixed(3)}</td><td class="mono r">${av('overlap').toFixed(1)}/11</td></tr>`;
+    };
+    const cmpHtml = both.length ? `
+      <div class="table-wrap" style="margin-bottom:16px;max-width:560px"><table>
+        <thead><tr><th>Model (${both.length} GW)</th><th class="r">Poin XI</th><th class="r">ρ</th><th class="r">Top 11</th></tr></thead>
+        <tbody>${cmpRow('xPts', byXpts, isX)}${cmpRow('Bobot kriteria', byWeights, !isX)}</tbody></table></div>` : '';
 
     if (!gwMetrics.length) return H.info('Tidak cukup data untuk backtest.');
 
@@ -3818,7 +3877,7 @@ const Render = {
 
     return `
       <div class="section-title">📊 Backtest Report — Model Performance</div>
-      ${H.info(`Menguji <b>GW Scoring dengan bobot Anda saat ini</b> di ${gwMetrics.length} GW lampau, hanya memakai data sebelum tiap GW dimulai.
+      ${H.info(`Menguji <b>${modelName}</b> di ${gwMetrics.length} GW lampau, hanya memakai data sebelum tiap GW dimulai.
         <b>Spearman ρ</b> = korelasi ranking prediksi vs aktual. <b>Top 11 Overlap</b> = berapa dari 11 pemain terbaik prediksi yang benar-benar masuk 11 terbaik aktual.`)}
 
       <div class="stat-strip">
@@ -3830,6 +3889,8 @@ const Render = {
         <div class="stat-box"><div class="stat-label">Kualitas Model</div><div class="stat-val" style="font-size:13px;color:${qualColor}">${qualLabel}</div></div>
       </div>
 
+      ${H.modelBadge()}
+      ${cmpHtml}
       <div class="chart-card" style="margin-bottom:16px;padding:12px">
         <div class="chart-title">Spearman ρ Trend per GW</div>
         ${sparkSvg}
@@ -3861,6 +3922,24 @@ const Render = {
   },
 
   // ── Shared Optimize Panel (GW + Scout) ──
+  // Timeline GW: geser ujung untuk mengubah rentang, geser bagian tengah untuk memindahkannya.
+  _lookbackTimeline(gws, used, tab, sub) {
+    const n = gws.length, a = gws.indexOf(used[0]), b = gws.indexOf(used[used.length - 1]);
+    const label = `GW${gws[a]}${a === b ? '' : '–' + gws[b]} (${b - a + 1} GW)`;
+    const handle = (k, i, l) => `<div class="lb-handle" data-h="${k}" role="slider" tabindex="0" aria-label="${l}"
+      aria-valuemin="${gws[0]}" aria-valuemax="${gws[n-1]}" aria-valuenow="${gws[i]}"></div>`;
+    return `<div class="lb-wrap">
+      <div class="lb-head"><span class="dim">Lookback performa:</span> <b class="lb-label">${label}</b>
+        <button class="btn btn-sm btn-secondary" onclick="Store.optimizeRange=null;Nav.goSubtab('${tab}','${sub}')">5 GW terakhir</button>
+        <button class="btn btn-sm btn-secondary" onclick="UI.setLookback(${gws[0]},${gws[n-1]},'${tab}','${sub}')">Semua</button></div>
+      <div class="lb-track" style="--n:${n};--a:${a};--b:${b}" data-gws="${gws.join(',')}" data-a="${a}" data-b="${b}" data-tab="${tab}" data-sub="${sub}"
+           onpointerdown="UI.lookbackDrag(event,this)" onkeydown="UI.lookbackKey(event,this)">
+        ${gws.map((g, i) => `<div class="lb-tick${i >= a && i <= b ? ' on' : ''}">${g}</div>`).join('')}
+        <div class="lb-band">${handle('a', a, 'GW awal')}${handle('b', b, 'GW akhir')}</div>
+      </div>
+    </div>`;
+  },
+
   _optimizePanel(mode) {
     if (!Store.bootstrap || !Store.players.length) return H.info('Data belum dimuat.');
     const weights   = mode === 'gw' ? Store.gwWeights : Store.scoutWeights;
@@ -3910,9 +3989,7 @@ const Render = {
       : gwsFixUsed?.length === 1 ? `GW${gwsFixUsed[0]}` : gwLabel;
     const allKeys = CRITERIA.map(c => c.key);
 
-    const lookbackOpts = [1,3,5].map(n =>
-      `<button class="filter-btn ${lookback===n?'active':''}" onclick="Store.optimizeLookback=${n};Nav.goSubtab('${parentTab}','${optTab}')">${n} GW</button>`
-    ).join('');
+    const lookbackOpts = this._lookbackTimeline(gwsFixUsed, gwsUsed, parentTab, optTab);
 
     // Sort: computable criteria by |r| desc, then rest
     const sortedKeys = [
@@ -3941,7 +4018,7 @@ const Render = {
         if (noData) {
           const hint = isFixKey
             ? 'tidak ada GW DGW/BGW dalam data'
-            : `tidak ada data dalam window ${lookback} GW`;
+            : `tidak ada data dalam window ${gwsUsed.length} GW`;
           return `<tr class="opt-dim">
             <td${tip}><span class="crit-label">${cr.label}</span> <span class="crit-group">${cr.group}</span></td>
             <td class="mono c dim" colspan="2" style="font-size:10px;color:var(--orange)" title="${hint}">⚠ ${hint}</td>
@@ -3992,7 +4069,7 @@ const Render = {
         <b>Kriteria performa</b> (ppg, form, xgi, dll.): lookback <b>${gwsUsed.length} GW</b> (${gwLabel}), <b>${eligibleCount} player-GW</b> eligible.<br>
         <b>Kriteria fixture</b> (FDR, Home, DGW/Blank): seluruh musim <b>${fixLabel}</b> — event DGW/BGW langka, butuh window penuh.`)}
       <div class="filters" style="margin-bottom:14px">
-        <span class="dim" style="font-size:12px;margin-right:8px">Lookback performa:</span>${lookbackOpts}
+        ${lookbackOpts}
         <span class="dim" style="font-size:11px;margin-left:auto">Sorted by |r|</span>
       </div>
       <div class="table-wrap" style="max-width:960px">
@@ -4023,6 +4100,55 @@ const Render = {
   },
 
   // ── GW Scoring table ───────────────────────────────────
+  // ── xPts — perkiraan poin beberapa GW ke depan ──
+  lineupXpts() {
+    const x = Store._xpts;
+    if (!x?.gws?.length) return H.info('Data xPts belum tersedia. File <code>data/xpts.json</code> dibuat otomatis oleh GitHub Actions.');
+    // GW yang deadline-nya sudah lewat tidak ditampilkan
+    const idx = x.gws.map((g, i) => [g, i]).filter(([g]) => g > Store.currentGW);
+    if (!idx.length) return H.info('Data xPts belum diperbarui untuk GW depan.');
+    const bs = Store.bootstrap, pos = {1:'GK',2:'DEF',3:'MID',4:'FWD'}, i0 = idx[0][1];
+    const teams = Object.fromEntries(bs.teams.map(t => [t.id, t.short_name]));
+    const mine = new Set((Store.mySquadData || []).map(p => p.id));
+    const onlyMine = Store.xptsMine && mine.size;
+    const list = bs.elements.filter(e => x.players[e.id] && e.status !== 'u').map(e => {
+      const d = x.players[e.id];
+      return { e, d, pos: pos[e.element_type], sum: idx.reduce((s, [, i]) => s + (d.xp[i] || 0), 0) };
+    }).filter(r => r.pos && (Store.posFilter === 'ALL' || r.pos === Store.posFilter) && (!onlyMine || mine.has(r.e.id)));
+    const sortI = idx.some(([, i]) => i === Store.xptsSort) ? Store.xptsSort : null;
+    list.sort((a, b) => sortI != null ? b.d.xp[sortI] - a.d.xp[sortI] : b.sum - a.sum);
+    const n = H.numFmt, cls = v => v >= 4.5 ? 's-hi' : v >= 3 ? 's-mid' : v >= 1 ? 's-lo' : 's-null';
+    const B = { main:'Main', gol:'Gol', assist:'Assist', cs:'Clean sheet', dc:'DefCon', save:'Save', bonus:'Bonus', minus:'Minus' };
+    const rows = list.slice(0, 150).map((r, i) => {
+      const tip = Object.entries(r.d.b || {}).map(([k, v]) => `${B[k]} ${v > 0 ? '+' : ''}${v}`).join(' · ');
+      return `<tr>
+        <td class="dim">${i+1}</td><td>${H.posPill(r.pos)}</td>
+        <td>${H.pLink({ id: r.e.id, Player: r.e.web_name })}${mine.has(r.e.id) ? ' <span title="Di skuad Anda" style="color:var(--green)">●</span>' : ''}${r.e.status !== 'a' ? '<span class="doubt-tag">⚠</span>' : ''}</td>
+        <td>${H.teamTag(teams[r.e.team])}</td>
+        <td class="mono dim r">£${(r.e.now_cost/10).toFixed(1)}</td>
+        <td class="mono r">${r.d.xm}'</td><td class="mono dim r">${Math.round(r.d.p60*100)}%</td>
+        ${idx.map(([, i2]) => `<td class="mono r ${cls(r.d.xp[i2])}" ${i2 === i0 ? `title="${H.esc(tip)}"` : ''}>${n(r.d.xp[i2], 1)}</td>`).join('')}
+        <td class="mono r" style="font-weight:700">${n(r.sum, 1)}</td>
+      </tr>`;
+    }).join('');
+    const go = js => `${js};Nav.goSubtab('lineup','xpts')`;
+    const btn = ['ALL','GK','DEF','MID','FWD'].map(p =>
+      `<button class="filter-btn ${Store.posFilter===p?'active':''}" onclick="${go(`Store.posFilter='${p}'`)}">${p}</button>`).join('');
+    const th = (l, i) => `<th class="r" style="cursor:pointer${sortI === i ? ';color:var(--green)' : ''}" title="Urutkan" onclick="${go(`Store.xptsSort=${i}`)}">${l}</th>`;
+    return `
+      <div class="section-title">📈 xPts — Perkiraan Poin GW${idx[0][0]}-${idx[idx.length-1][0]}</div>
+      ${H.info('Perkiraan poin FPL dari peluang bermain, xG/xA, clean sheet, DefCon, bonus, dan lawan. Klik judul kolom untuk mengurutkan. Arahkan kursor ke kolom GW pertama untuk melihat rinciannya.')}
+      <div class="filters">${btn}
+        ${mine.size ? `<button class="filter-btn ${onlyMine?'active':''}" onclick="${go('Store.xptsMine=!Store.xptsMine')}">Skuad saya</button>` : ''}
+        <span class="dim" style="font-size:12px;margin-left:auto">${Math.min(150, list.length)} dari ${list.length} pemain</span>
+      </div>
+      <div class="table-wrap max-h"><table>
+        <thead><tr><th>#</th><th>Pos</th><th>Pemain</th><th>Tim</th><th class="r">£</th>
+          <th class="r" title="Perkiraan menit per laga bila fit">Menit</th><th class="r" title="Peluang main 60 menit atau lebih bila fit">≥60'</th>
+          ${idx.map(([g, i]) => th('GW' + g, i)).join('')}${th('Total', null)}</tr></thead>
+        <tbody>${rows}</tbody></table></div>`;
+  },
+
   lineupScoring() {
     const pl = Store.scoredPlayers;
     if (!pl.length) return H.error('Tidak ada data pemain.');
@@ -4048,7 +4174,7 @@ const Render = {
         <td>${H.teamTag(p.Team)}</td>
         <td>
           <div class="score-bar-wrap">
-            <span class="mono ${H.scoreClass(sc)}" style="min-width:36px">${sc.toFixed(2)}</span>
+            <span class="mono ${H.gwClass(sc)}" style="min-width:36px">${sc.toFixed(2)}</span>
             <div class="score-bar"><div class="score-bar-fill" style="width:${bw}%;background:${H.scoreColor(sc)}"></div></div>
           </div>
         </td>
@@ -4066,6 +4192,7 @@ const Render = {
 
     return `
       ${H.gwTargetBanner()}
+      ${H.modelBadge()}
       <div class="filters">
         ${filterBtns}
         <input class="search-input" type="text" placeholder="Cari pemain…"
@@ -4220,6 +4347,7 @@ const Render = {
 
     return `
       ${H.gwTargetBanner()}
+      ${H.modelBadge()}
       ${weightBadge}
       <div class="rank-grid">${cards}</div>
       ${summaryStrip}
@@ -4262,7 +4390,7 @@ const Render = {
         <td style="font-size:15px;font-weight:600">${H.pLink(p)}${d}${dgw}${badge}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
-        <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(2)}</td>
         ${ptsCell}
         <td class="mono dim r">${H.numFmt(p.FDR_next,1)}</td>
         <td class="mono dim r">${H.numFmt(p.PPG,1)}</td>
@@ -4428,7 +4556,7 @@ const Render = {
       const cap = all.find(p=>p.id===savedRec.captain) || null;
       const totalActual = all.reduce((s,p)=>s+(p.livePoints??0),0);
       const capBonus = cap?.livePoints ?? 0;
-      if (all.length) bestForm = { name: savedRec.formation, total: savedRec.total, all, cap, rank: 1, totalActual, capBonus, totalWithCap: totalActual + capBonus, saved: true };
+      if (all.length) bestForm = { name: savedRec.formation, total: savedRec.total, all, cap, rank: 1, totalActual, capBonus, totalWithCap: totalActual + capBonus, saved: true, model: savedRec.model || 'weights' };
     }
     const recPtsRank = 1 + byPts.filter(f=>f.totalWithCap>bestForm.totalWithCap).length;
 
@@ -4546,7 +4674,7 @@ const Render = {
 
     // Detail pemain formasi terbaik
     html += `
-      <div class="section-title" style="margin-top:24px">Detail Poin Rekomendasi — ${bestForm.name} (Total: ${bestForm.totalWithCap} pts) · GW${targetGW}</div>
+      <div class="section-title" style="margin-top:24px">Detail Poin Rekomendasi — ${bestForm.name} (Total: ${bestForm.totalWithCap} pts) · GW${targetGW}${bestForm.saved && (bestForm.model === 'xpts') !== Store.usingXpts ? ` · <span class="dim">skor dari model ${bestForm.model === 'xpts' ? 'xPts' : 'bobot kriteria'}, tidak sebanding dengan skor formasi di atas</span>` : ''}</div>
       <div class="table-wrap">
         <table>
           <thead><tr>
@@ -4564,7 +4692,7 @@ const Render = {
         <td style="font-weight:600">${H.pLink(p)}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
         <td class="dim" style="font-size:12px">${p.isHome?'🏠':'✈'} ${p.opponent||'?'}</td>
-        <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
         <td class="mono r ${H.ptsClass(H.gwPts(p.id,p.livePoints,p.liveMinutes))}" style="font-weight:700">${H.gwPts(p.id,p.livePoints,p.liveMinutes)??'–'}</td>
         <td class="c">${isCap?'<span style="background:var(--gold);color:#000;padding:1px 6px;border-radius:3px;font-size:10px;font-weight:800">C ×2</span>':''}</td>
         <td class="mono r" style="font-weight:700;color:${contrib>=8?'var(--green)':contrib>=4?'var(--blue)':'var(--text3)'}">${typeof H.gwPts(p.id,p.livePoints,p.liveMinutes)==='number'?contrib:(H.gwPts(p.id,p.livePoints,p.liveMinutes)??contrib)}</td>
@@ -4603,7 +4731,7 @@ const Render = {
         <td>${H.posPill(p.Position)}</td>
         <td style="font-weight:600">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
-        <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
         <td class="mono r ${H.ptsClass(H.gwPts(p.id,p.livePoints,p.liveMinutes))}" style="font-weight:700">${H.gwPts(p.id,p.livePoints,p.liveMinutes)??'–'}</td>
         <td class="mono r" style="color:${diff>=0?'var(--green)':'var(--red)'}">
           ${p.livePoints!=null?(diff>=0?'+':'')+diff.toFixed(1):'–'}
@@ -4760,7 +4888,7 @@ const Render = {
         <td>${H.posPill(p.Position)}</td>
         <td style="font-weight:600">${H.pLink(p)}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
         <td>${H.teamTag(p.Team)}</td>
-        <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(2)}</td>
         <td class="mono r" style="color:var(--gold);font-weight:700">${diffScore.toFixed(2)}</td>
         <td class="mono r dim">${H.pct(p.TSB)}</td>
         <td class="c">${p.isHome?'🏠':'✈'} <span class="dim" style="font-size:11px">${p.opponent}</span></td>
@@ -5506,7 +5634,7 @@ const Render = {
         <td>${H.posPill(p.Position)}</td>
         <td>${p.Player?H.pLink(p):'?'}${d}</td>
         <td>${H.teamTag(p.Team||p.Team2||'?')}</td>
-        <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
+        <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(2)}</td>
         <td class="mono dim r">${H.numFmt(p['FDR Next']||p.FDR_next,1)}</td>
         <td class="c">${p['Home?']===true||p.isHome===true?'🏠':'✈'}</td>
         <td class="mono r">${H.numFmt(p.Form||p.form,1)}</td>
@@ -5756,7 +5884,7 @@ const Render = {
           <td style="font-weight:600">${H.pLink(c)}${c.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
           <td>${H.teamTag(c.Team)}</td>
           <td class="mono r">£${c.Price.toFixed(1)}</td>
-          <td class="mono r ${H.scoreClass(c.GWScore)}">${c.GWScore.toFixed(2)}</td>
+          <td class="mono r ${H.gwClass(c.GWScore)}">${c.GWScore.toFixed(2)}</td>
           <td class="mono r ${dCls}" style="font-weight:700">${c.delta>=0?'+':''}${c.delta.toFixed(2)}</td>
           <td class="mono dim r">${H.numFmt(c.FDR_next,1)}</td>
           <td class="c">${c.isHome?'🏠':'✈'} <span class="dim" style="font-size:10px">${c.opponent||'?'}</span></td>
@@ -5816,7 +5944,7 @@ const Render = {
             <td style="font-weight:600">${H.pLink(p)}${p.doubt?' <span class="doubt-tag">⚠</span>':''}</td>
             <td>${H.teamTag(p.Team)}</td>
             <td class="mono r">£${p.Price.toFixed(1)}</td>
-            <td class="mono r ${H.scoreClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
+            <td class="mono r ${H.gwClass(p.GWScore)}">${p.GWScore.toFixed(2)}</td>
             <td class="mono dim r">${H.numFmt(p.FDR_next,1)}</td>
             <td class="c">${p.isHome?'🏠':'✈'} <span class="dim" style="font-size:10px">${p.opponent||'?'}</span></td>
             <td class="mono r">${H.numFmt(p.Form,1)}</td>
@@ -6924,7 +7052,7 @@ const Render = {
                     <td style="font-weight:600">${H.pLink(p)}</td>
                     <td>${H.teamTag(p.Team)}</td>
                     <td class="dim" style="font-size:12px">${scored?.isHome?'🏠':'✈'} ${scored?.opponent||'?'}</td>
-                    <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
+                    <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(2)}</td>
                     ${ptsCell}
                     <td class="mono dim r">${H.numFmt(p.PPG,1)}</td>
                     <td class="mono dim r">£${p.Price.toFixed(1)}</td>
@@ -7012,7 +7140,7 @@ const Render = {
         <td>${H.posPill(p.Position)}</td>
         <td style="font-weight:600${isOut?';text-decoration:line-through;opacity:.5':''}">${H.pLink(p)}</td>
         <td>${H.teamTag(p.Team)}</td>
-        <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(1)}</td>
+        <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(1)}</td>
         <td class="mono dim r">£${p.sellPrice.toFixed(1)}</td>
         <td class="mono dim r" style="font-size:10px">£${p.Price.toFixed(1)}</td>
         <td class="c">${isOut
@@ -7027,7 +7155,7 @@ const Render = {
       <td>${H.posPill(p.Position)}</td>
       <td style="font-weight:600">${H.pLink(p)}</td>
       <td>${H.teamTag(p.Team)}</td>
-      <td class="mono r ${H.scoreClass(p.GWScore)}">${(p.GWScore||0).toFixed(1)}</td>
+      <td class="mono r ${H.gwClass(p.GWScore)}">${(p.GWScore||0).toFixed(1)}</td>
       <td class="mono dim r">£${p.Price.toFixed(1)}</td>
       <td class="c"><button class="btn btn-sm" style="font-size:10px;padding:2px 6px;color:var(--red);border-color:var(--red)" onclick="UI.tsUndoIn(${p.id})">✕</button></td>
     </tr>`).join('');
@@ -7059,7 +7187,7 @@ const Render = {
           <td>${H.posPill(p.Position)}</td>
           <td style="font-weight:600">${H.pLink(p)}${p.doubt?'<span class="doubt-tag">⚠</span>':''}</td>
           <td>${H.teamTag(p.Team)}</td>
-          <td class="mono r ${H.scoreClass(sc)}">${sc.toFixed(2)}</td>
+          <td class="mono r ${H.gwClass(sc)}">${sc.toFixed(2)}</td>
           <td class="mono dim r">${H.numFmt(p.FDR_next,1)}</td>
           <td class="c">${p.isHome?'🏠':'✈'} <span class="dim" style="font-size:10px">${p.opponent||''}</span></td>
           <td class="mono r">${H.numFmt(p.Form,1)}</td>
@@ -7185,7 +7313,10 @@ const Render = {
     const benchPlayers = squad.filter(p=>p.squad_role==='Bench');
     const benchAvg = benchPlayers.length ? +(benchPlayers.reduce((s,p)=>(s+(p.ScoutScore||p.GWScore||0)),0)/benchPlayers.length).toFixed(1) : 0;
     const bestPlayer = squad.length ? squad.reduce((b,p)=>(p.ScoutScore||p.GWScore||0)>(b.ScoutScore||b.GWScore||0)?p:b,squad[0]) : null;
-    const lowScorers = squad.filter(p=>p.squad_role!=='Bench'&&(p.ScoutScore||p.GWScore||0)<3).length;
+    // Ambang mengikuti skala skor: xPts berskala poin (starter biasa ±3-3,5), bobot berskala 0-10.
+    const TH = Store.usingXpts ? { low: 2.2, bench: [4, 3.3, 2.6], benchLate: 3, cap: [6.5, 5.5] }
+                               : { low: 3,   bench: [5.5, 4.5, 3.5], benchLate: 4, cap: [9, 7] };
+    const lowScorers = squad.filter(p=>p.squad_role!=='Bench'&&(p.ScoutScore||p.GWScore||0)<TH.low).length;
 
     // Analyze upcoming GWs
     const upcoming = (Store.fixtures||[]).filter(f=>!f.finished_provisional&&f.event>gw).sort((a,b)=>a.event-b.event);
@@ -7207,6 +7338,8 @@ const Render = {
       const teamMap = {};
       bs.teams.forEach(t => { teamMap[t.id] = t; });
       const fc = Process.fdrCalc(bs);
+      const xf = Store.usingXpts ? Process.xptsFor(gwNum) : null;   // xPts khusus GW ini
+      const benchGW = xf && benchPlayers.length ? benchPlayers.reduce((s,p)=>s+xf(p),0)/benchPlayers.length : benchAvg;
 
       // Find best captain for THIS GW from ALL available players (user can transfer 1 in)
       let bestCap = null, bestCapFDR = 5, bestCapScore = 0;
@@ -7221,16 +7354,17 @@ const Render = {
         const opp = teamMap[isHome?fix.team_a:fix.team_h];
         if (!opp) return;
         const fdr = fc.fdrAtk(opp, isHome);
-        const capS = (p.GWScore||0) + (isHome?1.5:0) + (fdr<2.0?3:fdr<2.5?1.5:0) + (p.Form||0)*0.3;
+        // xPts sudah memuat lawan, kandang, dan jumlah laga
+        const capS = xf ? xf(p) : (p.GWScore||0) + (isHome?1.5:0) + (fdr<2.0?3:fdr<2.5?1.5:0) + (p.Form||0)*0.3;
         if (capS > bestCapScore || (capS === bestCapScore && fdr < bestCapFDR)) {
-          bestCap = { Player:p.Player, Team:p.Team, Position:p.Position, oppName:opp.short_name, isHome, GWScore:p.GWScore, Form:p.Form };
+          bestCap = { Player:p.Player, Team:p.Team, Position:p.Position, oppName:opp.short_name, isHome, GWScore:xf?xf(p):p.GWScore, Form:p.Form };
           bestCapFDR = fdr;
           bestCapScore = capS;
         }
       });
 
       return { gw:gwNum, matches:gwFixes.length, dgwTeams, isHalf, myBlanks,
-               bestCap, bestCapFDR, bestCapScore };
+               bestCap, bestCapFDR, bestCapScore, benchGW };
     });
 
     // Score each chip per GW (raw scores)
@@ -7256,9 +7390,9 @@ const Render = {
 
         if (chip.key === 'bboost') {
           // BB ONLY valuable when bench is genuinely strong
-          if (benchAvg >= 5.5) score += 6;
-          else if (benchAvg >= 4.5) score += 4;
-          else if (benchAvg >= 3.5) score += 1;
+          if (ga.benchGW >= TH.bench[0]) score += 6;
+          else if (ga.benchGW >= TH.bench[1]) score += 4;
+          else if (ga.benchGW >= TH.bench[2]) score += 1;
           else score -= 6; // HARD PENALIZE: weak bench = absolutely don't use BB
 
           // DGW bonus (bench players get double fixtures)
@@ -7274,7 +7408,7 @@ const Render = {
           if (lowScorers >= 5) score -= 3;
 
           // Late season: only if bench is actually good
-          if (isLateseason && benchAvg >= 4) score += 2;
+          if (isLateseason && ga.benchGW >= TH.benchLate) score += 2;
         }
 
         if (chip.key === '3xc') {
@@ -7284,8 +7418,8 @@ const Render = {
           else if (ga.bestCap && ga.bestCapFDR < 2.2) score += 3;
           else if (ga.bestCap && ga.bestCapFDR < 2.5) score += 1;
           if (ga.bestCap?.isHome) score += 1;
-          if (ga.bestCapScore >= 9) score += 3;
-          else if (ga.bestCapScore >= 7) score += 2;
+          if (ga.bestCapScore >= TH.cap[0]) score += 3;
+          else if (ga.bestCapScore >= TH.cap[1]) score += 2;
           // DGW captain (double fixture!) is premium
           const capTeam = Store.bootstrap?.teams?.find(t=>t.short_name===ga.bestCap?.Team);
           if (capTeam) {
@@ -7445,8 +7579,8 @@ const Render = {
 
     // Strategic advice
     const advices = [];
-    if (benchAvg < 3.5 && remaining.some(c=>c.key==='bboost')) {
-      advices.push(`⚠ <b>Bench terlalu lemah untuk BB (avg ${benchAvg})</b> — prioritaskan upgrade bench via transfer reguler atau Wildcard sebelum menggunakan Bench Boost. Target bench avg ≥ 4.5 untuk BB yang efektif. Bench saat ini: ${benchPlayers.map(p=>p.Player+' ('+((p.ScoutScore||p.GWScore||0).toFixed(1))+')').join(', ')||'–'}`);
+    if (benchAvg < TH.bench[2] && remaining.some(c=>c.key==='bboost')) {
+      advices.push(`⚠ <b>Bench terlalu lemah untuk BB (avg ${benchAvg})</b> — prioritaskan upgrade bench via transfer reguler atau Wildcard sebelum menggunakan Bench Boost. Target bench avg ≥ ${TH.bench[1]} untuk BB yang efektif. Bench saat ini: ${benchPlayers.map(p=>p.Player+' ('+((p.ScoutScore||p.GWScore||0).toFixed(1))+')').join(', ')||'–'}`);
     }
     if (lowScorers >= 3 && remaining.some(c=>c.key==='bboost')) {
       advices.push(`🔄 <b>${lowScorers} pemain XI berkinerja rendah</b> — fokus upgrade starting XI dulu sebelum BB. Bench Boost hanya efektif saat seluruh 15 pemain berkualitas tinggi.`);
@@ -9362,6 +9496,70 @@ const UI = {
     Process.applyScores(players);
   },
 
+  setLookback(from, to, tab, sub) {
+    Store.optimizeRange = [from, to];
+    Nav.goSubtab(tab, sub);
+  },
+  _lookbackShow(el, a, b) {
+    const gws = el.dataset.gws.split(',');
+    el.dataset.a = a; el.dataset.b = b;
+    el.style.setProperty('--a', a); el.style.setProperty('--b', b);
+    el.querySelectorAll('.lb-tick').forEach((t, i) => t.classList.toggle('on', i >= a && i <= b));
+    el.parentElement.querySelector('.lb-label').textContent = `GW${gws[a]}${a === b ? '' : '–' + gws[b]} (${b - a + 1} GW)`;
+  },
+  _lookbackCommit(el) {
+    const gws = el.dataset.gws.split(',').map(Number);
+    this.setLookback(gws[+el.dataset.a], gws[+el.dataset.b], el.dataset.tab, el.dataset.sub);
+  },
+  // Selama digeser hanya timeline yang berubah; korelasi dihitung ulang saat dilepas.
+  lookbackDrag(ev, el) {
+    if (ev.button) return;
+    ev.preventDefault();
+    const n = el.dataset.gws.split(',').length, box = el.getBoundingClientRect();
+    const at = e => Math.max(0, Math.min(n - 1, Math.floor((e.clientX - box.left) / box.width * n)));
+    const a0 = +el.dataset.a, b0 = +el.dataset.b, start = at(ev), x0 = ev.clientX;
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    let mode = ev.target.dataset.h || (ev.target.closest('.lb-band') ? 'move' : null);
+    // Klik di luar rentang: ujung terdekat melompat ke sana
+    let a1 = a0, b1 = b0;
+    if (!mode) { if (start < a0) { mode = 'a'; a1 = start; } else { mode = 'b'; b1 = start; } this._lookbackShow(el, a1, b1); }
+    const move = e => {
+      const d = Math.round((e.clientX - x0) / (box.width / n));   // relatif titik awal, supaya tidak melompat
+      if (mode === 'a') this._lookbackShow(el, clamp(a1 + d, 0, b1), b1);
+      else if (mode === 'b') this._lookbackShow(el, a1, clamp(b1 + d, a1, n - 1));
+      else { const s = clamp(d, -a0, n - 1 - b0); this._lookbackShow(el, a0 + s, b0 + s); }
+    };
+    const end = e => {
+      el.removeEventListener('pointermove', move);
+      el.removeEventListener('pointerup', end);
+      el.removeEventListener('pointercancel', end);
+      if (e.type === 'pointercancel') this._lookbackShow(el, a0, b0);
+      else if (+el.dataset.a !== a0 || +el.dataset.b !== b0) this._lookbackCommit(el);
+    };
+    el.setPointerCapture(ev.pointerId);
+    el.addEventListener('pointermove', move);
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+  },
+  lookbackKey(ev, el) {
+    const h = ev.target.dataset.h, d = ev.key === 'ArrowLeft' ? -1 : ev.key === 'ArrowRight' ? 1 : 0;
+    if (!h || !d) return;
+    ev.preventDefault();
+    const n = el.dataset.gws.split(',').length;
+    let a = +el.dataset.a, b = +el.dataset.b;
+    if (h === 'a') a = Math.max(0, Math.min(b, a + d)); else b = Math.min(n - 1, Math.max(a, b + d));
+    this._lookbackShow(el, a, b);
+    this._lookbackCommit(el);
+    document.querySelector(`.panel.active .lb-handle[data-h="${h}"]`)?.focus();
+  },
+
+  setScoreModel(m) {
+    Store.scoreModel = m === 'weights' ? 'weights' : 'xpts';
+    try { localStorage.setItem('fplScoreModel', Store.scoreModel); } catch {}
+    this.rebuildPlayers();
+    Nav.goTab(Nav.current);
+  },
+
   async changeTargetGW(gw) {
     Store._evalAuto = false;
     Store.targetGW = gw; // 0 = auto
@@ -9393,6 +9591,7 @@ const UI = {
         const wh = await Fetch.githubJSON('weights-history.json');
         if (wh) { Store._weightsHistory = wh; console.log(`[UI] ✓ Weights history loaded: ${Object.keys(wh).length} GWs`); }
       }
+      if (!Store._xptsHist) Store._xptsHist = await Fetch.githubJSON('xpts-history.json');
 
       // Live data for target GW. GW berjalan: pakai Store.liveEvent (live-all
       // bisa tertinggal berjam-jam, dan menit basi membuat pemain tampil "-").
@@ -9588,6 +9787,7 @@ const UI = {
   },
 
   loadSettings() {
+    try { if (localStorage.getItem('fplScoreModel') === 'weights') Store.scoreModel = 'weights'; } catch {}
     const raw = localStorage.getItem('fplDashCfg');
     if (!raw) {
       // First-time visitor: clear owner defaults so guest starts fresh
@@ -9736,7 +9936,8 @@ const App = {
     UI.renderGwStatus();
 
     // ── Step 2: Live event (try GitHub first, then CORS proxy) ──
-    let liveData = await Fetch.githubJSON('live.json');
+    let [liveData, xpts] = await Promise.all([Fetch.githubJSON('live.json'), Fetch.githubJSON('xpts.json')]);
+    if (xpts) Store._xpts = xpts;
     if (!liveData) liveData = await Fetch.liveEvent(gw);
     Store.liveEvent = liveData;
 
@@ -10033,6 +10234,7 @@ const App = {
         const wh = await Fetch.githubJSON('weights-history.json');
         if (wh) Store._weightsHistory = wh;
       }
+      if (!Store._xptsHist) Store._xptsHist = await Fetch.githubJSON('xpts-history.json');
     } finally {
       Store._historicalLoading = false;
       Store._historicalTried   = true;   // sekali saja, supaya render ulang tidak jadi loop

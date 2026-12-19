@@ -2452,3 +2452,22 @@ body.pm-lock { overflow: hidden; }
 .pm-back[hidden] { display: none; }
 /* Saat tombol Kembali tampil, isi mulai di bawah baris tombol */
 .pm-back:not([hidden]) ~ .pm-body { clear: both; padding-top: 8px; }
+
+/* ── Timeline Lookback (Optimize) ── */
+.lb-wrap { width: 100%; max-width: 640px; }
+.lb-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-bottom: 8px; }
+.lb-label { color: var(--green); margin-right: auto; }
+.lb-track { position: relative; display: flex; height: 40px; border: 1px solid var(--border2); border-radius: 6px;
+  user-select: none; -webkit-user-select: none; touch-action: none; cursor: pointer; }
+.lb-tick { flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: center;
+  font: 11px 'JetBrains Mono', monospace; color: var(--text3); }
+.lb-tick.on { color: var(--green); font-weight: 700; }
+.lb-band { position: absolute; top: -1px; bottom: -1px; left: calc(var(--a) / var(--n) * 100%);
+  width: calc((var(--b) - var(--a) + 1) / var(--n) * 100%); border: 2px solid var(--green); border-radius: 6px;
+  background: rgba(0,230,118,.12); cursor: grab; }
+.lb-band:active { cursor: grabbing; }
+.lb-handle { position: absolute; top: 0; bottom: 0; width: 14px; cursor: ew-resize; }
+.lb-handle[data-h="a"] { left: -8px; }
+.lb-handle[data-h="b"] { right: -8px; }
+.lb-handle::after { content: ''; position: absolute; top: 8px; bottom: 8px; left: 4px; width: 6px; border-radius: 3px; background: var(--green); }
+.lb-handle:focus-visible { outline: 2px solid var(--blue); border-radius: 4px; }
