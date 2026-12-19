@@ -898,6 +898,93 @@ const Process = {
     return result;
   },
 
+  // ── Keadaan sebelum GW lampau (dipakai Backtest Mode & Backtest Report) ──
+  // Statistik pemain diganti snapshot GW-1, dan hasil laga mulai GW itu disembunyikan
+  // supaya FDR tidak memakai skor yang saat itu belum ada. Field tanpa riwayat dinolkan,
+  // bukan dibiarkan berisi angka hari ini: nilainya jadi sama untuk semua pemain.
+  SNAP_FIELDS: {
+    points_per_game:'ppg', form:'form', total_points:'tp', minutes:'mn', expected_goal_involvements:'xgi',
+    expected_goals_conceded:'xgc', saves:'sv', ict_index:'ict', yellow_cards:'yc', goals_scored:'gl',
+    assists:'as', clean_sheets:'cs', bonus:'bn',
+  },
+  // Kriteria berbobot yang tidak punya riwayat, jadi tidak ikut diuji.
+  untestedCriteria(weights) {
+    const known = new Set([...Object.keys(this.SNAP_FIELDS), 'event_points', 'now_cost', 'value_form', 'value_season']);
+    return Object.keys(weights).filter(k => {
+      const c = CRITERIA_MAP[k];
+      return c && c.type !== 'computed' && !known.has(c.field) && Object.values(weights[k]).some(v => v > 0);
+    });
+  },
+  historicalInputs(bs, fixtures, gw, snap, prevLive) {
+    const prevPts = {};
+    (prevLive || []).forEach(e => { prevPts[e.id] = e.tp; });
+    const noHist = [...new Set(CRITERIA.map(c => c.field).filter(Boolean)), 'transfers_in_event', 'transfers_out_event'];
+    const elements = bs.elements.map(el => {
+      const s = snap[el.id] || {};
+      // Status cedera saat itu tidak tersimpan, jadi semua pemain dianggap tersedia.
+      const e = { ...el, status: 'a', chance_of_playing_next_round: null };
+      noHist.forEach(f => { e[f] = 0; });
+      Object.entries(this.SNAP_FIELDS).forEach(([f, k]) => { e[f] = s[k] || 0; });
+      e.event_points = prevPts[el.id] || 0;
+      e.now_cost     = s.pr || el.now_cost;
+      e.value_form   = +(e.form / (e.now_cost / 10)).toFixed(1);
+      e.value_season = +(e.total_points / (e.now_cost / 10)).toFixed(1);
+      return e;
+    });
+    const fx = (fixtures || []).map(f => f.event && f.event < gw ? f
+      : { ...f, finished: false, finished_provisional: false, team_h_score: null, team_a_score: null });
+    return { bs: { ...bs, elements }, fixtures: fx };
+  },
+
+  // Uji satu GW lampau dengan mesin skor & pemilih formasi yang sama dengan GW Recommendation.
+  backtestGW(gw, weights) {
+    const snap = Store._snapshotsData?.[gw - 1], live = Store._liveAllData?.[gw];
+    if (!snap || !live?.length) return null;
+    const h = this.historicalInputs(Store.bootstrap, Store.fixtures, gw, snap, Store._liveAllData[gw - 1]);
+    const keep = { targetGW: Store.targetGW, _liveSrcGW: Store._liveSrcGW };
+    let players;
+    try {
+      Store.targetGW = gw;
+      players = this.fromBootstrap(h.bs, h.fixtures, null).players;
+    } finally { Object.assign(Store, keep); }
+    players.forEach(p => { p.GWScore = this.calcGWScore(p, weights); });
+    const minMin = this.minMinutesFilter(players);
+    const pool   = players.filter(p => p.minutes >= minMin);
+    const act = {};
+    live.forEach(e => { act[e.id] = e; });
+
+    const rated = pool.filter(p => !p.isBlank && act[p.id]);
+    if (rated.length < 20) return null;
+    // Nilai seri (banyak pemain berpoin sama) diberi peringkat rata-rata.
+    const ranks = vals => {
+      const o = vals.map((v, i) => [v, i]).sort((a, b) => b[0] - a[0]), r = [];
+      for (let i = 0; i < o.length;) {
+        let j = i; while (j < o.length && o[j][0] === o[i][0]) j++;
+        for (let q = i; q < j; q++) r[o[q][1]] = (i + j + 1) / 2;
+        i = j;
+      }
+      return r;
+    };
+    const n = rated.length, mid = (n + 1) / 2;
+    const rP = ranks(rated.map(p => p.GWScore)), rA = ranks(rated.map(p => act[p.id].tp));
+    let num = 0, dP = 0, dA = 0;
+    rP.forEach((v, i) => { num += (v-mid)*(rA[i]-mid); dP += (v-mid)**2; dA += (rA[i]-mid)**2; });
+
+    const top = f => new Set([...rated].sort((a, b) => f(b) - f(a)).slice(0, 11).map(p => p.id));
+    const tA = top(p => act[p.id].tp), tP = top(p => p.GWScore);
+
+    const fm  = this.rankFormations(this.buildAllFormations(pool))[0];
+    const pts = p => act[p?.id]?.tp || 0;
+    const cap = act[fm.cap?.id]?.mn > 0 ? fm.cap : fm.vc;
+    return {
+      gw, n, spearman: dP && dA ? +(num / Math.sqrt(dP * dA)).toFixed(3) : 0,
+      overlap: [...tP].filter(id => tA.has(id)).length,
+      formation: fm.name, xiPts: fm.all.reduce((s, p) => s + pts(p), 0) + pts(cap),
+      meanA: +(rated.reduce((s, p) => s + act[p.id].tp, 0) / n).toFixed(1),
+      avgFpl: Store.bootstrap.events.find(e => e.id === gw)?.average_entry_score || null,
+    };
+  },
+
   // ── Snapshot-based correlation engine (no data leakage) ──────────────
   // Uses snaps[GW-1] (performance) + fixtures[GW] (fixture info) as features
   // vs liveAll[GW] as actuals. Returns { overallCorr, suggested, gwsUsed,
@@ -1853,7 +1940,9 @@ const Process = {
   _computeHistoricalFeatures(players, lookback = 10) {
     const liveAll = Store._liveAllData;
     if (!liveAll) return {};
-    const gwList = Object.keys(liveAll).map(Number).sort((a, b) => a - b);
+    const tgt = Store.targetGW;
+    const isPast = tgt > 0 && tgt <= Store.currentGW;   // GW lampau: jangan intip hasilnya
+    const gwList = Object.keys(liveAll).map(Number).filter(g => !isPast || g < tgt).sort((a, b) => a - b);
     const recentGWs = gwList.slice(-Math.max(2, lookback));
     const features = {};
     players.forEach(p => {
@@ -2091,8 +2180,17 @@ const Nav = {
     this.goTab(tabOk ? saved.tab : 'lineup');
   },
 
+  // Evaluasi Poin memindahkan target ke GW berjalan. Begitu ditinggalkan, kembalikan ke
+  // Auto supaya tab saran (Scout, Transfer, Captain, dst) tidak memakai data historis.
+  _leaveEval(tab) {
+    if (!Store._evalAuto || (tab === 'lineup' && Store.subtab.lineup === 'gweval')) return;
+    Store._evalAuto = false;
+    UI.changeTargetGW(0);
+  },
+
   goTab(tab) {
     this.current = tab;
+    this._leaveEval(tab);
     document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab===tab));
     document.querySelectorAll('.panel').forEach(p => p.classList.toggle('active', p.id===`panel-${tab}`));
     this.renderSubtabs(tab);
@@ -2113,6 +2211,7 @@ const Nav = {
 
   goSubtab(tab, key) {
     Store.subtab[tab] = key;
+    this._leaveEval(tab);
     this.renderSubtabs(tab);
     Render.panel(tab, key);
     this.save();
@@ -2177,6 +2276,7 @@ const H = {
       const hasAdaptW = !!Store._backtestAdaptiveWeights;
       let statusParts = [];
       if (hasSnap) statusParts.push(`<span style="color:var(--green)">✓ Data historis GW${gw-1}</span>`);
+      else if (gw === 1) statusParts.push('<span style="color:var(--red)">⚠ Belum ada data sebelum GW1</span>, skor memakai statistik saat ini');
       else statusParts.push(`<span style="color:var(--red)">⚠ Snapshot belum ada</span> — run GitHub Actions`);
       if (hasAdaptW) statusParts.push(`<span style="color:var(--green)">✓ Adaptive weights</span>`);
       return `<div class="info-box" style="background:rgba(255,145,0,.08);border-color:rgba(255,145,0,.3);color:var(--orange);margin-bottom:14px">
@@ -3416,7 +3516,7 @@ const Render = {
       html += `
         <div class="section-title" style="margin-top:24px">📊 Perbandingan Bobot — GW${gw} Adaptive vs Manual</div>
         <div class="info-box">
-          <b>Mode Backtest aktif.</b> Rekomendasi GW${gw} saat ini menggunakan <b style="color:var(--green)">adaptive weights</b> (dihitung dari korelasi data GW1-${gw-1}).
+          <b>Mode Backtest aktif.</b> Rekomendasi GW${gw} saat ini menggunakan <b style="color:var(--green)">adaptive weights</b> (dihitung dari korelasi hasil GW${gw-1}).
           <br>Kolom hijau = bobot adaptive yang digunakan. Kolom putih = bobot manual Anda.
         </div>
         <div class="table-wrap" style="max-width:800px">
@@ -3643,9 +3743,10 @@ const Render = {
   backtestReport() {
     const snaps = Store._snapshotsData;
     const liveAll = Store._liveAllData;
-    const weightsHist = Store._weightsHistory;
 
     if (!snaps || !liveAll) {
+      App.ensureHistoricalData();   // render ulang sendiri saat selesai
+      if (!Store._historicalTried) return H.info('Memuat data historis (snapshots + live-all)…');
       return `
         <div class="section-title">📊 Backtest Report</div>
         ${H.info(`Data historis belum tersedia. Push <code>fetch-fpl.js</code> dan run GitHub Actions untuk generate:
@@ -3663,72 +3764,18 @@ const Render = {
     const gwNums = Object.keys(snaps).map(Number).filter(g => g > 1 && liveAll[g]?.length).sort((a,b)=>a-b);
     if (!gwNums.length) return H.info('Tidak ada GW dengan data snapshot + live.');
 
-    const teamMap = {};
-    bs.teams.forEach(t => { teamMap[t.id] = t; });
-    const posMap = {1:'GK',2:'DEF',3:'MID',4:'FWD'};
-
-    // For each GW: compute predicted score (using GW-1 snapshot + current user weights)
-    // vs actual points, then calculate metrics
-    const gwMetrics = gwNums.map(gwNum => {
-      const snap = snaps[gwNum - 1]; // Stats before this GW
-      const live = liveAll[gwNum];   // Actual points this GW
-      if (!snap || !live?.length) return null;
-
-      const liveMap = {};
-      live.forEach(e => { liveMap[e.id] = e.tp; });
-
-      // Build pseudo-players from snapshot and score them
-      const players = Object.entries(snap)
-        .filter(([id, s]) => s.mn >= 90 && liveMap[+id] != null)
-        .map(([id, s]) => {
-          const actual = liveMap[+id];
-          const m90 = s.mn / 90;
-          // Simple predicted score using key criteria
-          const pred = (s.ppg || 0) * 0.3 + (s.form || 0) * 0.25 +
-            (m90 > 0 ? (s.xgi || 0) / m90 : 0) * 0.2 +
-            (m90 > 0 ? (s.sv || 0) / m90 : 0) * 0.1 +
-            (s.ict || 0) * 0.002;
-          return { id: +id, pred, actual, pos: posMap[s.pos] || '?' };
-        });
-
-      if (players.length < 20) return null;
-
-      // Metrics
-      const n = players.length;
-      const meanA = players.reduce((s,p) => s + p.actual, 0) / n;
-      const meanP = players.reduce((s,p) => s + p.pred, 0) / n;
-
-      // MAE
-      const mae = +(players.reduce((s,p) => s + Math.abs(p.actual - p.pred), 0) / n).toFixed(2);
-
-      // RMSE
-      const rmse = +(Math.sqrt(players.reduce((s,p) => s + Math.pow(p.actual - p.pred, 2), 0) / n)).toFixed(2);
-
-      // Spearman rank correlation
-      const sortedA = [...players].sort((a,b) => b.actual - a.actual);
-      const sortedP = [...players].sort((a,b) => b.pred - a.pred);
-      const rankA = {}, rankP = {};
-      sortedA.forEach((p,i) => { rankA[p.id] = i + 1; });
-      sortedP.forEach((p,i) => { rankP[p.id] = i + 1; });
-      const dSq = players.reduce((s,p) => s + Math.pow((rankA[p.id]||0) - (rankP[p.id]||0), 2), 0);
-      const spearman = +(1 - (6 * dSq) / (n * (n*n - 1))).toFixed(3);
-
-      // Top 11: how many of predicted top 11 are in actual top 11?
-      const top11pred = new Set(sortedP.slice(0, 11).map(p => p.id));
-      const top11actual = new Set(sortedA.slice(0, 11).map(p => p.id));
-      const overlap = [...top11pred].filter(id => top11actual.has(id)).length;
-
-      // Has adaptive weights?
-      const hasAdapt = !!weightsHist?.[gwNum];
-
-      return { gw: gwNum, n, mae, rmse, spearman, overlap, hasAdapt, meanA: +meanA.toFixed(1) };
-    }).filter(Boolean);
+    // Model yang diuji = GW Scoring dengan bobot manual yang sedang dipakai.
+    const gwMetrics = gwNums.map(g => Process.backtestGW(g, Store.gwWeights)).filter(Boolean);
+    const untested  = Process.untestedCriteria(Store.gwWeights).map(k => CRITERIA_MAP[k].label);
 
     if (!gwMetrics.length) return H.info('Tidak cukup data untuk backtest.');
 
     // Overall averages
-    const avgMAE = +(gwMetrics.reduce((s,m) => s + m.mae, 0) / gwMetrics.length).toFixed(2);
-    const avgRMSE = +(gwMetrics.reduce((s,m) => s + m.rmse, 0) / gwMetrics.length).toFixed(2);
+    const vsFpl   = gwMetrics.filter(m => m.avgFpl != null);
+    const avgXI   = +(gwMetrics.reduce((s,m) => s + m.xiPts, 0) / gwMetrics.length).toFixed(1);
+    const avgDiff = vsFpl.length ? +(vsFpl.reduce((s,m) => s + m.xiPts - m.avgFpl, 0) / vsFpl.length).toFixed(1) : 0;
+    const signed  = v => (v > 0 ? '+' : '') + v;
+    const dCol    = v => v > 0 ? 'var(--green)' : v < 0 ? 'var(--red)' : 'var(--text3)';
     const avgSpearman = +(gwMetrics.reduce((s,m) => s + m.spearman, 0) / gwMetrics.length).toFixed(3);
     const avgOverlap = +(gwMetrics.reduce((s,m) => s + m.overlap, 0) / gwMetrics.length).toFixed(1);
     const qualColor = avgSpearman >= 0.3 ? 'var(--green)' : avgSpearman >= 0.15 ? 'var(--gold)' : 'var(--red)';
@@ -3742,12 +3789,12 @@ const Render = {
         <td class="c dim">GW${m.gw}</td>
         <td class="mono r">${m.n}</td>
         <td class="mono r">${m.meanA}</td>
-        <td class="mono r">${m.mae}</td>
-        <td class="mono r">${m.rmse}</td>
+        <td class="mono r" title="Formasi ${m.formation}" style="font-weight:700">${m.xiPts}</td>
+        <td class="mono r">${m.avgFpl ?? '–'}</td>
+        <td class="mono r" style="color:${dCol(m.xiPts - m.avgFpl)}">${m.avgFpl == null ? '–' : signed(m.xiPts - m.avgFpl)}</td>
         <td class="mono r" style="color:${sColor};font-weight:700">${m.spearman}</td>
         <td style="min-width:80px"><div class="corr-bar"><div class="corr-fill corr-pos" style="width:${barW}%"></div></div></td>
         <td class="mono c" style="color:${m.overlap>=6?'var(--green)':m.overlap>=4?'var(--gold)':'var(--red)'}">${m.overlap}/11</td>
-        <td class="c">${m.hasAdapt?'<span style="color:var(--green)">✓</span>':'<span class="dim">–</span>'}</td>
       </tr>`;
     }).join('');
 
@@ -3771,13 +3818,13 @@ const Render = {
 
     return `
       <div class="section-title">📊 Backtest Report — Model Performance</div>
-      ${H.info(`Mengukur akurasi model prediksi terhadap poin aktual di ${gwMetrics.length} GW. 
+      ${H.info(`Menguji <b>GW Scoring dengan bobot Anda saat ini</b> di ${gwMetrics.length} GW lampau, hanya memakai data sebelum tiap GW dimulai.
         <b>Spearman ρ</b> = korelasi ranking prediksi vs aktual. <b>Top 11 Overlap</b> = berapa dari 11 pemain terbaik prediksi yang benar-benar masuk 11 terbaik aktual.`)}
 
       <div class="stat-strip">
         <div class="stat-box"><div class="stat-label">GW Dianalisis</div><div class="stat-val">${gwMetrics.length}</div></div>
-        <div class="stat-box"><div class="stat-label">Avg MAE</div><div class="stat-val dim">${avgMAE}</div></div>
-        <div class="stat-box"><div class="stat-label">Avg RMSE</div><div class="stat-val dim">${avgRMSE}</div></div>
+        <div class="stat-box"><div class="stat-label">Avg Poin XI</div><div class="stat-val">${avgXI}</div></div>
+        <div class="stat-box"><div class="stat-label">vs Rata-rata FPL</div><div class="stat-val" style="color:${dCol(avgDiff)}">${signed(avgDiff)}</div></div>
         <div class="stat-box"><div class="stat-label">Avg Spearman ρ</div><div class="stat-val" style="color:${qualColor}">${avgSpearman}</div></div>
         <div class="stat-box"><div class="stat-label">Avg Top 11</div><div class="stat-val" style="color:var(--gold)">${avgOverlap}/11</div></div>
         <div class="stat-box"><div class="stat-label">Kualitas Model</div><div class="stat-val" style="font-size:13px;color:${qualColor}">${qualLabel}</div></div>
@@ -3792,12 +3839,12 @@ const Render = {
         <table>
           <thead><tr>
             <th class="c">GW</th><th class="r">Pemain</th><th class="r">Avg Pts</th>
-            <th class="r" title="Mean Absolute Error">MAE</th>
-            <th class="r" title="Root Mean Squared Error">RMSE</th>
+            <th class="r" title="Poin aktual XI rekomendasi, termasuk kapten">Poin XI</th>
+            <th class="r" title="Rata-rata poin manajer FPL di GW itu">Avg FPL</th>
+            <th class="r" title="Poin XI dikurangi Avg FPL">Selisih</th>
             <th class="r" title="Spearman Rank Correlation">ρ</th>
             <th>Korelasi</th>
             <th class="c" title="Berapa dari top 11 prediksi yang benar di top 11 aktual">Top 11</th>
-            <th class="c" title="Adaptive weights tersedia">Adapt</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>
@@ -3805,10 +3852,11 @@ const Render = {
 
       <div class="info-box" style="margin-top:16px">
         <b>Cara baca:</b><br>
-        • <b>MAE</b>: Rata-rata selisih absolut prediksi vs aktual. Lebih kecil = lebih baik.<br>
-        • <b>RMSE</b>: Root mean squared error. Penalti lebih besar untuk error besar.<br>
+        • <b>Poin XI</b>: Poin aktual XI terbaik versi model, termasuk kapten (wakil bila kapten tidak main), tanpa autosub.<br>
+        • <b>Selisih</b>: Poin XI dikurangi rata-rata manajer FPL. Positif = model lebih baik dari rata-rata.<br>
         • <b>Spearman ρ</b>: Korelasi ranking (-1 s/d +1). ≥0.3 = baik, ≥0.15 = cukup, <0.15 = perlu tune.<br>
-        • <b>Top 11 Overlap</b>: Berapa pemain prediksi terbaik yang benar-benar mencetak poin terbaik. ≥6/11 = bagus.
+        • <b>Top 11 Overlap</b>: Berapa pemain prediksi terbaik yang benar-benar mencetak poin terbaik. ≥6/11 = bagus.<br>
+        • <b>Batasan</b>: Status cedera saat itu tidak tersimpan, jadi semua pemain dianggap tersedia.${untested.length ? ` Kriteria tanpa riwayat tidak ikut diuji: ${untested.join(', ')}.` : ''}
       </div>`;
   },
 
@@ -4163,9 +4211,9 @@ const Render = {
 
     // Weight source indicator
     const usingAdaptive = !!Store._activeBacktestWeights;
-    const weightBadge = (isPastGW || isCurrentFinished) && usingAdaptive
+    const weightBadge = usingAdaptive
       ? `<div class="info-box" style="background:rgba(0,230,118,.06);border-color:rgba(0,230,118,.2);color:var(--green);margin-bottom:10px;font-size:12px">
-          ⚡ Menggunakan <b>Adaptive Weights GW${Store.targetGW}</b> (optimal dari data historis).
+          ⚡ Menggunakan <b>Adaptive Weights</b> dari hasil GW${Store.targetGW-1}.
           <a href="#" onclick="Nav.goSubtab('lineup','wlineup');return false" style="color:var(--blue);margin-left:8px">Lihat perbandingan →</a>
         </div>`
       : '';
@@ -4338,7 +4386,13 @@ const Render = {
     // Evaluasi hanya untuk GW berjalan / yang sudah berjalan — bukan GW depan (mode Auto = GW depan)
     if ((!Store.targetGW || Store.targetGW > Store.currentGW) && Store.currentGW > 0 && !Store._evalSwitching) {
       Store._evalSwitching = true;
-      UI.changeTargetGW(Store.currentGW).finally(() => { Store._evalSwitching = false; });
+      // Ditunda satu langkah: bila datanya sudah termuat, changeTargetGW langsung merender,
+      // dan hasilnya akan tertimpa pesan "Memuat…" di bawah.
+      Promise.resolve().then(() => {
+        const done = UI.changeTargetGW(Store.currentGW);
+        Store._evalAuto = true;
+        return done;
+      }).finally(() => { Store._evalSwitching = false; });
       return H.info(`Memuat evaluasi GW${Store.currentGW}…`);
     }
     const targetGW = Store.targetGW || Store.currentGW;
@@ -7793,9 +7847,7 @@ const UI = {
       const live = await Fetch._net(CFG.FPL + `event/${Store.currentGW}/live/`, 12000);
       if (live?.elements) Store.liveEvent = live;
 
-      const { players } = Process.fromBootstrap(Store.bootstrap, Store.fixtures, Store.liveEvent);
-      Store.players = players;
-      Process.applyScores(players);
+      this.rebuildPlayers();
       Store.dataSource = 'fpl';
       this.setSrc('fpl');
       this.refreshGwStatusEls();
@@ -8835,9 +8887,7 @@ const UI = {
     Store.fdrHorizon = Math.max(1, Math.min(8, +n || 3));
     // Re-process players with new horizon
     if (Store.bootstrap && Store.fixtures) {
-      const { players } = Process.fromBootstrap(Store.bootstrap, Store.fixtures, Store.liveEvent);
-      Store.players = players;
-      Process.applyScores(players);
+      this.rebuildPlayers();
     }
     document.getElementById('fdr-horizon-val')?.textContent && (document.getElementById('fdr-horizon-val').textContent = Store.fdrHorizon);
   },
@@ -8987,9 +9037,7 @@ const UI = {
           if (liveData) {
             Store.liveEvent = liveData;
             // Re-process players with new live data
-            const { players } = Process.fromBootstrap(Store.bootstrap, Store.fixtures, liveData);
-            Store.players = players;
-            Process.applyScores(players);
+            this.rebuildPlayers();
 
             // Update live points in my squad
             if (Store.mySquadData?.length) {
@@ -9278,7 +9326,44 @@ const UI = {
     sel.innerHTML = html;
   },
 
+  // Bangun ulang Store.players sesuai Store.targetGW. Semua jalur (ganti GW, polling live,
+  // sinkronisasi, horizon FDR) lewat sini supaya GW lampau tidak tertimpa data hari ini.
+  rebuildPlayers() {
+    const gw = Store.targetGW || 0;
+    const isPast = gw > 0 && gw <= Store.currentGW;
+    const live = gw === 0 ? Store.liveEvent
+      : gw === Store.currentGW ? (Store.liveEvent || Store._targetLiveData)
+      : isPast ? Store._targetLiveData : null;
+
+    // GW lampau: pakai statistik snapshot GW-1, sebelum skor dihitung.
+    const snapshot = isPast ? Store._snapshotsData?.[gw - 1] : null;
+    const src = snapshot
+      ? Process.historicalInputs(Store.bootstrap, Store.fixtures, gw, snapshot, Store._liveAllData?.[gw - 1])
+      : { bs: Store.bootstrap, fixtures: Store.fixtures };
+    const { players } = Process.fromBootstrap(src.bs, src.fixtures, live);
+    if (snapshot) {
+      // Untuk tampilan saja (skor sudah dihitung): status & kepemilikan tetap data terkini.
+      players.forEach(p => {
+        const el = H._elById(p.id);
+        if (!el) return;
+        p.status = el.status;
+        p.doubt  = el.status === 'd';
+        p.avail  = el.chance_of_playing_next_round;
+        p.TSB    = +el.selected_by_percent || 0;
+        p.EP     = +el.ep_next || 0;
+        p.TIn    = +el.transfers_in_event || 0;
+        p.TOut   = +el.transfers_out_event || 0;
+      });
+    }
+    Store.players = players;
+
+    // Bobot adaptif GW N dihitung dari hasil GW N, jadi untuk GW N dipakai bobot GW N-1.
+    Store._backtestAdaptiveWeights = (isPast && Store._weightsHistory?.[gw - 1]) || null;
+    Process.applyScores(players);
+  },
+
   async changeTargetGW(gw) {
+    Store._evalAuto = false;
     Store.targetGW = gw; // 0 = auto
     const label = gw === 0 ? 'Auto' : `GW${gw}`;
     console.log(`[UI] Target GW changed → ${label}`);
@@ -9331,71 +9416,9 @@ const UI = {
       liveData = Store.liveEvent;
     }
 
+    if (Store.targetGW !== gw) return;   // pengguna sudah pindah GW selagi data dimuat
     Store._targetLiveData = liveData;
-
-    // ── Process players with correct fixtures ──
-    const { players } = Process.fromBootstrap(Store.bootstrap, Store.fixtures, liveData);
-
-    // ── Override stats with historical snapshot (GW N-1) ──
-    const snapshotGW = isPast ? gw - 1 : 0;
-    const snapshot = snapshotGW > 0 ? Store._snapshotsData?.[snapshotGW] : null;
-    if (snapshot) {
-      let overridden = 0;
-      players.forEach(p => {
-        const snap = snapshot[p.id];
-        if (!snap) return;
-        overridden++;
-        // Override display values
-        p.PPG = snap.ppg || 0;
-        p.Form = snap.form || 0;
-        p.TP = snap.tp || 0;
-        p.minutes = snap.mn || 0;
-        p.xGI = snap.xgi || 0;
-        p.xGC = snap.xgc || 0;
-        p.Saves = snap.sv || 0;
-        p.ICT = snap.ict || 0;
-        p.YC = snap.yc || 0;
-        p.Price = (snap.pr || 0) / 10;
-        const m90 = p.minutes >= 90 ? p.minutes / 90 : null;
-        p.xGCpm = m90 ? +(p.xGC / m90).toFixed(3) : null;
-        // Also override _raw so _computeAllScores uses historical values
-        if (p._raw) {
-          p._raw.points_per_game = snap.ppg || 0;
-          p._raw.form = snap.form || 0;
-          p._raw.total_points = snap.tp || 0;
-          p._raw.minutes = snap.mn || 0;
-          p._raw.expected_goal_involvements = snap.xgi || 0;
-          p._raw.expected_goals_conceded = snap.xgc || 0;
-          p._raw.saves = snap.sv || 0;
-          p._raw.ict_index = snap.ict || 0;
-          p._raw.yellow_cards = snap.yc || 0;
-          p._raw.now_cost = snap.pr || p._raw.now_cost;
-          p._raw.goals_scored = snap.gl || 0;
-          p._raw.assists = snap.as || 0;
-          p._raw.clean_sheets = snap.cs || 0;
-          p._raw.bonus = snap.bn || 0;
-          // Derived fields
-          const gp = snap.gp || 1;
-          p._raw.value_form = gp > 0 ? +((snap.form||0) / ((snap.pr||100)/10)).toFixed(1) : 0;
-          p._raw.value_season = gp > 0 ? +((snap.tp||0) / ((snap.pr||100)/10)).toFixed(1) : 0;
-        }
-      });
-      console.log(`[UI] ✓ Snapshot GW${snapshotGW} applied: ${overridden} players overridden`);
-    } else if (isPast && snapshotGW > 0) {
-      console.log(`[UI] ⚠ No snapshot for GW${snapshotGW} — using current stats`);
-    }
-
-    Store.players = players;
-
-    // ── Apply adaptive weights for this GW if available ──
-    if (isPast && Store._weightsHistory?.[gw]) {
-      Store._backtestAdaptiveWeights = Store._weightsHistory[gw];
-      console.log(`[UI] ✓ Adaptive weights GW${gw}: ${Object.keys(Store._backtestAdaptiveWeights).join(',')}`);
-    } else {
-      Store._backtestAdaptiveWeights = null;
-    }
-
-    Process.applyScores(players);
+    this.rebuildPlayers();
 
     // ── Update badge ──
     const badge = document.getElementById('gw-badge');
@@ -9718,9 +9741,7 @@ const App = {
     Store.liveEvent = liveData;
 
     // ── Step 3: Process players ──
-    const { players } = Process.fromBootstrap(bootstrap, fixtures, liveData);
-    Store.players = players;
-    Process.applyScores(players);
+    UI.rebuildPlayers();
 
     const elapsed = Date.now() - Store.loadStart;
     const srcLabel = Store.dataSource === 'github' ? 'github' : Store.cacheMisses === 0 ? 'cached' : 'fpl';
@@ -10018,7 +10039,7 @@ const App = {
     }
     console.log(`[App] Historical: snapshots=${Object.keys(Store._snapshotsData||{}).length} GW, live-all=${Object.keys(Store._liveAllData||{}).length} GW`);
     const sub = Store.subtab[Nav.current];
-    if (sub === 'optimize' || sub === 'soptimize') Nav.goSubtab(Nav.current, sub);
+    if (sub === 'optimize' || sub === 'soptimize' || sub === 'backtest') Nav.goSubtab(Nav.current, sub);
   },
 
   // transfer-impact.json digenerate GitHub Actions dari CFG.MY_ENTRY_ID milik

@@ -56,15 +56,27 @@ async function main(){
     const meta=load('elem-meta.json')||{};
     const cached=load('elem-hist.json')||{};
     // meta.gw!==gw (bukan <): cache GW38 musim lalu harus dianggap basi saat musim baru mulai dari GW1
-    const fresh=meta.gw!==gw||Object.keys(cached).length<100;
+    // Dalam GW yang sama, cache yang diambil di awal GW belum berisi laga yang belum dimainkan.
+    // Jadi ambil ulang sekali saat GW selesai, dan sekali lagi saat poinnya final (data_checked).
+    const ev=bs.events.find(e=>e.id===gw)||{};
+    const fresh=meta.gw!==gw||Object.keys(cached).length<100||(!!ev.finished&&!meta.finished)||(!!ev.data_checked&&!meta.checked);
+    // Pemain yang gagal diambil di run sebelumnya dicoba lagi tanpa mengulang semuanya.
+    const retry=new Set(meta.failed||[]);
+    const need=fresh?pids:pids.filter(id=>retry.has(id));
     let hist={};
-    if(!fresh){log(`⚡ Incremental: cached GW${meta.gw}, skip refetch`);hist=cached;}
+    if(!need.length){log(`⚡ Incremental: cached GW${meta.gw}, skip refetch`);hist=cached;}
     else{
-      log(`🔄 Fetching ${pids.length} element-summaries (×${CFG.C} parallel)...`);
-      const tasks=pids.map(id=>async()=>{const s=await get(CFG.FPL+`/element-summary/${id}/`);return{id,h:s?.history||[]};});
+      log(`🔄 Fetching ${need.length} element-summaries (×${CFG.C} parallel)...`);
+      const tasks=need.map(id=>async()=>{const s=await get(CFG.FPL+`/element-summary/${id}/`);return{id,h:s?.history||[]};});
       const r=await parallel(tasks);
-      r.forEach(x=>{if(x?.h?.length)hist[x.id]=x.h;});
-      save('elem-hist.json',hist);save('elem-meta.json',{gw,at:new Date().toISOString()});
+      // Pengambilan yang gagal memakai cache lama, asal masih musim yang sama (nomor GW tidak mundur).
+      if(meta.gw<=gw)hist={...cached};
+      const failed=[];
+      r.forEach((x,i)=>{if(!x)failed.push(need[i]);else if(x.h.length)hist[x.id]=x.h;});
+      if(failed.length)log(`⚠ ${failed.length} element-summary gagal, dicoba lagi di run berikutnya`);
+      save('elem-hist.json',hist);
+      save('elem-meta.json',{gw,at:new Date().toISOString(),
+        finished:fresh?!!ev.finished:!!meta.finished,checked:fresh?!!ev.data_checked:!!meta.checked,failed});
     }
     log(`✅ Histories:${Object.keys(hist).length} players`);
 
@@ -77,7 +89,7 @@ async function main(){
       const gp={},gl=[];
       bs.elements.forEach(el=>{
         const h=hist[el.id];if(!h)return;
-        const past=h.filter(r=>r.round<=g),cur=h.find(r=>r.round===g);
+        const past=h.filter(r=>r.round<=g),cur=h.filter(r=>r.round===g);
         if(!past.length)return;
         const tp=past.reduce((s,r)=>s+(r.total_points||0),0),mn=past.reduce((s,r)=>s+(r.minutes||0),0);
         const played=past.filter(r=>r.minutes>0),gms=played.length,ppg=gms?+(tp/gms).toFixed(1):0;
@@ -85,8 +97,10 @@ async function main(){
         const sum=(f)=>past.reduce((s,r)=>s+(+(r[f]||0)),0);
         gp[el.id]={ppg,form,tp,mn,gp:gms,xgi:+sum('expected_goal_involvements').toFixed(2),xgc:+sum('expected_goals_conceded').toFixed(2),
           sv:sum('saves'),bn:sum('bonus'),ict:+sum('ict_index').toFixed(1),gl:sum('goals_scored'),as:sum('assists'),cs:sum('clean_sheets'),yc:sum('yellow_cards'),
-          pr:cur?.value||el.now_cost,pos:el.element_type,tm:el.team};
-        if(cur)gl.push({id:el.id,tp:cur.total_points,bn:cur.bonus,mn:cur.minutes});
+          pr:past[past.length-1].value||el.now_cost,pos:el.element_type,tm:el.team};
+        // DGW: satu pemain punya dua baris di round yang sama, jadi dijumlahkan.
+        const add=f=>cur.reduce((s,r)=>s+(r[f]||0),0);
+        if(cur.length)gl.push({id:el.id,tp:add('total_points'),bn:add('bonus'),mn:add('minutes')});
       });
       snaps[g]=gp;liveAll[g]=gl;
     }
@@ -180,7 +194,7 @@ async function main(){
         const nm={};bs.elements.forEach(p=>{nm[p.id]=p.web_name;});
         const gpMap={};
         [...new Set(tr.flatMap(t=>[t.element_in,t.element_out]))].forEach(id=>{
-          if(hist[id]){gpMap[id]={};hist[id].forEach(h=>{gpMap[id][h.round]=h.total_points||0;});}
+          if(hist[id]){gpMap[id]={};hist[id].forEach(h=>{gpMap[id][h.round]=(gpMap[id][h.round]||0)+(h.total_points||0);});}
         });
         const imp=fin.map(g=>{
           const gt=tr.filter(t=>t.event===g);if(!gt.length)return{gw:g,impact:0,transfers:[]};
