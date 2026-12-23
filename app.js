@@ -6462,6 +6462,7 @@ const Render = {
       <div class="section-title">Grafik Liga
         <button id="share-all-btn" class="btn btn-sm btn-primary" onclick="UI.shareAllLeague()" style="margin-left:auto;font-size:10px">📤 Share All</button>
       </div>
+      ${UI.inviteRowHtml()}
       <div class="charts-grid">
         <div class="chart-card wide" id="card-bumpchart">
           <div class="chart-header"><div class="chart-title">📈 Ranking per GW — Bump Chart</div>
@@ -7720,8 +7721,9 @@ const Render = {
               oninput="UI.lookupTeamId(this.value)">
             <div class="hint">Temukan di URL profil FPL: fantasy.premierleague.com/entry/<b>ID</b>/event/…</div>
             <div id="team-lookup-result" class="team-lookup-box">
-              ${detectedName ? `<div class="lookup-ok">✓ Tim: <b>${detectedName}</b> — Manajer: ${detectedPlayer}</div>` : CFG.myTeamId ? '<div class="lookup-pending">Mendeteksi nama tim…</div>' : ''}
+              ${detectedName ? `<div class="lookup-ok">✓ Tim: <b>${H.esc(detectedName)}</b> — Manajer: ${H.esc(detectedPlayer)}</div>` : CFG.myTeamId ? '<div class="lookup-pending">Mendeteksi nama tim…</div>' : ''}
             </div>
+            ${UI.teamSearchHtml('my-team-id')}
           </div>
           <div class="btn-row">
             <button class="btn btn-primary" onclick="UI.saveAndRefresh()">Simpan & Refresh</button>
@@ -8084,6 +8086,108 @@ const UI = {
     } catch (e) {
       console.log('[Sync] cek live gagal:', e.message);
     }
+  },
+
+  // ── Notifikasi "GW final, siap dishare" ──
+  // Final = data_checked dari FPL dan klasemen liga tidak sedang dihitung ulang.
+  // Hanya jalan selama aplikasi terbuka (termasuk di latar belakang).
+  _finalWatchId: null,
+  _finalBusy: false,
+  _finalPending: null,
+
+  startFinalWatch() {
+    if (!this._finalWatchId) {
+      this._finalWatchId = setInterval(() => this._finalTick(), 5 * 60000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) this._finalTick(); });
+      navigator.serviceWorker?.addEventListener('message', e => {
+        if (String(e.data?.tag || '').startsWith('fpl-final')) this.openFinalShare();
+      });
+    }
+    this._finalTick();
+  },
+
+  async _finalTick() {
+    if (this._finalBusy || !Store.bootstrap?.events) return;
+    const now = Date.now();
+    const ev = Store.bootstrap.events.filter(e => new Date(e.deadline_time).getTime() <= now).pop();
+    if (!ev) return;
+    const isFinal = () => Store.currentGW === ev.id && this.gwStatus()?.key === 'final';
+    // _finalPending: GW sudah final tapi data liganya belum berhasil diambil ulang
+    const retry = isFinal() && this._finalPending === ev.id;
+    if (isFinal() && !retry) {
+      try { await App._leagueP; } catch {}
+      if (isFinal() && this._finalPending !== ev.id) this._showFinalBanner(ev);
+      return;
+    }
+
+    // Belum perlu bertanya ke FPL sebelum laga terakhir GW ini kira-kira selesai
+    const kos = (Store.fixtures || []).filter(f => f.event === ev.id && f.kickoff_time).map(f => new Date(f.kickoff_time).getTime());
+    if (!kos.length || now < Math.max(...kos) + 110 * 60000) return;
+
+    this._finalBusy = true;
+    try {
+      if (!retry) {
+        const bs = await Fetch._net(CFG.FPL + 'bootstrap-static/', 12000);
+        if (!bs?.events?.find(e => e.id === ev.id)?.data_checked) return;
+        const es = await Fetch._net(CFG.FPL + 'event-status/');
+        if (!es || /updating/i.test(es.leagues || '')) return;
+        this._finalPending = ev.id;
+        await this.syncGwStatusLive();
+        if (!isFinal()) return;
+      }
+      // Data liga di GitHub masih dari sebelum final: ambil ulang dulu supaya yang dishare benar
+      Store._freshGW = ev.id;
+      await App.reloadLeague(ev.id);
+      await App._leagueP;   // liga bisa diganti selagi memuat
+      if (Store._freshGW !== ev.id) { console.log('[Final] data liga belum bisa diambil ulang, dicoba lagi nanti'); return; }
+      this._finalPending = null;
+      this._showFinalBanner(ev);
+      if (localStorage.getItem('fplFinalNotified') !== ev.deadline_time) {
+        localStorage.setItem('fplFinalNotified', ev.deadline_time);
+        this.notify(`✅ GW${ev.id} sudah final`, { body: 'Poin tidak akan berubah lagi. Hasil liga siap dishare.', tag: `fpl-final-${ev.id}` });
+      }
+    } catch (e) {
+      console.log('[Final] cek gagal:', e.message);
+    } finally { this._finalBusy = false; }
+  },
+
+  // Banner di aplikasi; muncul sampai dibuka atau ditutup, sekali per GW.
+  _showFinalBanner(ev) {
+    if (localStorage.getItem('fplFinalSeen') === ev.deadline_time || document.getElementById('final-banner')) return;
+    const el = document.createElement('div');
+    el.id = 'final-banner';
+    el.className = 'final-banner';
+    el.dataset.key = ev.deadline_time;
+    el.setAttribute('role', 'status');
+    el.innerHTML = `<div><b>✅ GW${ev.id} sudah final</b><small>Poin tidak akan berubah lagi. Siap dishare.</small></div>
+      <button class="btn btn-sm btn-primary" onclick="UI.openFinalShare()">Buka Grafik Liga</button>
+      <button class="final-x" onclick="UI.closeFinalBanner()" aria-label="Tutup">✕</button>`;
+    document.body.appendChild(el);
+  },
+
+  closeFinalBanner() {
+    const el = document.getElementById('final-banner');
+    if (!el) return;
+    localStorage.setItem('fplFinalSeen', el.dataset.key);
+    el.remove();
+  },
+
+  openFinalShare() {
+    this.closeFinalBanner();
+    Store.subtab.league = 'charts';
+    Nav.goTab('league');
+    document.getElementById('share-all-btn')?.scrollIntoView({ block: 'center' });
+  },
+
+  // Chrome Android menolak `new Notification()`, jadi utamakan lewat service worker.
+  async notify(title, opts) {
+    if (!('Notification' in window) || Notification.permission !== 'granted') return;
+    const o = { icon: 'icons/icon-192.png', ...opts };
+    try {
+      const reg = await navigator.serviceWorker?.getRegistration();
+      if (reg) { await reg.showNotification(title, o); return; }
+    } catch {}
+    try { new Notification(title, o); } catch (e) { console.log('[Notif] gagal:', e.message); }
   },
 
   renderGwStatus() {
@@ -8483,6 +8587,58 @@ const UI = {
     return null;
   },
 
+  // ── Undangan mini league ──
+  // Kode undangan hanya terlihat oleh anggota yang login ke FPL, tidak ada di API publik.
+  // Jadi diisi sekali per liga dan disimpan di perangkat ini saja (repo-nya publik).
+  _invites() { try { return JSON.parse(localStorage.getItem('fplDashInvites')) || {}; } catch { return {}; } },
+
+  // Terima kode saja, link auto-join, atau teks undangan yang memuat link itu
+  _parseInvite(v) {
+    const s = String(v ?? '').trim();
+    const code = s.match(/auto-join\/([a-z0-9]+)/i)?.[1] || (/^[a-z0-9]{5,12}$/i.test(s) ? s : null);
+    return code ? { code, url: `https://fantasy.premierleague.com/leagues/auto-join/${code}` } : null;
+  },
+
+  _inviteNote(raw) {
+    const inv = this._parseInvite(raw);
+    if (inv) return `✓ Undangan ikut di Share All. <a href="${inv.url}" target="_blank" rel="noopener">Tes link</a>`;
+    return raw?.trim() ? 'Format tidak dikenali. Tempel kode atau link auto-join dari FPL.'
+      : 'Belum diisi, jadi undangan tidak ikut di Share All. Kodenya ada di situs FPL: buka liga ini, lalu Invite friends.';
+  },
+
+  inviteRowHtml() {
+    const lid = CFG.leagues[CFG.selectedLeagueIdx]?.id, lg = Store.leagueData?.league;
+    if (!lid || (lg?.id === lid && (lg.closed || lg.league_type === 's'))) return '';   // liga sistem/tertutup tak bisa diundang
+    const code = this._invites()[lid] || '';
+    return `<div class="invite-row">
+      <label for="invite-code">🔗 Undangan liga</label>
+      <input id="invite-code" type="text" value="${H.esc(code)}" placeholder="kode atau link undangan" autocomplete="off" autocapitalize="off" spellcheck="false" oninput="UI.saveInvite(${+lid}, this.value)">
+      <div class="hint" id="invite-note" aria-live="polite">${this._inviteNote(code)}</div>
+    </div>`;
+  },
+
+  saveInvite(lid, raw) {
+    const all = this._invites(), inv = this._parseInvite(raw);
+    if (inv) all[lid] = inv.code; else delete all[lid];
+    try { localStorage.setItem('fplDashInvites', JSON.stringify(all)); } catch {}
+    const note = document.getElementById('invite-note');
+    if (note) note.innerHTML = this._inviteNote(raw);
+  },
+
+  _leagueShareMeta() {
+    const lg = CFG.leagues[CFG.selectedLeagueIdx];
+    const name = Store.leagueData?.league?.name || lg?.name || 'FPL';
+    const gw = Store.currentGW || '';
+    // Kode dibaca hanya bila barisnya memang ditampilkan untuk liga ini
+    const inv = this.inviteRowHtml() ? this._parseInvite(this._invites()[lg.id]) : null;
+    const text = [
+      `🏆 ${name} — GW${gw}`,
+      inv && `👉 Gabung liga ini: ${inv.url}\nKode liga: ${inv.code}`,
+      `📊 Lihat FPL Dashboard: ${location.origin}${location.pathname}`,
+    ].filter(Boolean).join('\n\n');
+    return { title: `${name} — GW${gw}`, text };
+  },
+
   async shareAllLeague() {
     const btn = document.getElementById('share-all-btn');
     const setBtn = (txt, dis) => { if (btn) { btn.textContent = txt; btn.disabled = dis; } };
@@ -8492,7 +8648,16 @@ const UI = {
       const files = this._pendingShareFiles;
       this._pendingShareFiles = null;
       setBtn('📤 Share All', false);
-      return this._shareFiles(files);
+      return this._shareFiles(files, this._leagueShareMeta());
+    }
+    // Gambar berasal dari data yang dimuat, undangan dari liga yang dipilih: keduanya harus liga yang sama
+    const lid = CFG.leagues[CFG.selectedLeagueIdx]?.id;
+    const sameLeague = () => !!lid && Store.leagueData?.league?.id === lid && CFG.leagues[CFG.selectedLeagueIdx]?.id === lid;
+    if (!sameLeague() || !Store.leagueMatrix) {
+      if (lid && Store.leagueData && !sameLeague()) App.loadLeagueData(Store.currentGW);
+      setBtn('⏳ Data liga belum siap', true);
+      setTimeout(() => setBtn('📤 Share All', false), 2500);
+      return;
     }
 
     const cards = [
@@ -8517,19 +8682,15 @@ const UI = {
 
     if (!files.length) return;
     if (files.length < cards.length) console.warn(`[ShareAll] hanya ${files.length}/${cards.length} grafik berhasil di-capture`);
-    await this._shareFiles(files);
+    if (!sameLeague()) return;   // liga diganti saat capture: gambar & undangan tak lagi cocok
+    await this._shareFiles(files, this._leagueShareMeta());
   },
 
-  async _shareFiles(files) {
+  async _shareFiles(files, meta) {
     const btn = document.getElementById('share-all-btn');
     if (navigator.share && navigator.canShare?.({ files })) {
-      const leagueName = Store.leagueData?.league?.name || CFG.leagues[CFG.selectedLeagueIdx]?.name || 'FPL';
       try {
-        await navigator.share({
-          title: `${leagueName} — GW${Store.currentGW||''}`,
-          text: `FPL Dashboard League Report — GW${Store.currentGW||''}\n${window.location.href}`,
-          files
-        });
+        await navigator.share({ ...meta, files });
       } catch (e) {
         if (e?.name === 'NotAllowedError') {
           // Capture took too long and the click's user-activation expired: ask for one more tap
@@ -8553,6 +8714,10 @@ const UI = {
       setTimeout(() => URL.revokeObjectURL(url), 5000);
       await new Promise(r => setTimeout(r, 400));
     }
+    // Unduhan tidak membawa teks, jadi link dan undangannya disalin ke clipboard
+    let msg = '✓ Teks & link tersalin';
+    try { await navigator.clipboard.writeText(meta.text); } catch { msg = 'Teks gagal disalin'; }
+    if (btn) { btn.textContent = msg; setTimeout(() => { btn.textContent = '📤 Share All'; }, 3000); }
   },
 
   cycleTheme() {
@@ -8940,6 +9105,7 @@ const UI = {
             oninput="UI._onboardingLookup(this.value)"
             style="width:100%;margin-top:6px;font-size:15px;padding:10px 12px">
           <div id="onboarding-lookup-result" style="margin-top:8px;min-height:22px"></div>
+          ${this.teamSearchHtml('onboarding-team-id')}
         </div>
         <div class="onboarding-actions">
           <button class="btn btn-secondary" onclick="UI._onboardingSkip()">Lewati</button>
@@ -8988,7 +9154,7 @@ const UI = {
         this._onboardingInfo = { id, teamName: info.name, playerName, leagues };
 
         // Render semua inline di satu div — tidak perlu elemen terpisah
-        let html = `<div class="lookup-ok">✓ Tim: <b>${info.name}</b> — Manajer: ${playerName}</div>`;
+        let html = `<div class="lookup-ok">✓ Tim: <b>${H.esc(info.name)}</b> — Manajer: ${H.esc(playerName)}</div>`;
 
         if (leagues.length > 0) {
           html += `<div style="margin-top:10px;padding:10px;background:var(--bg3);border-radius:6px;border:1px solid var(--border)">
@@ -8996,7 +9162,7 @@ const UI = {
               📋 Liga ditemukan (${leagues.length})
             </div>
             ${leagues.map(l => `<div style="padding:3px 0;font-size:12px;color:var(--text)">
-              <span style="color:var(--green)">✓</span> ${l.name}
+              <span style="color:var(--green)">✓</span> ${H.esc(l.name)}
               <span style="color:var(--text3);font-size:10px"> (ID: ${l.id})</span>
             </div>`).join('')}
           </div>`;
@@ -9194,7 +9360,7 @@ const UI = {
       if ('Notification' in window && Notification.permission === 'granted') {
         if (diff <= 3600000 && diff > 3599000 && !notified1h) {
           notified1h = true;
-          new Notification('⚽ FPL Deadline 1 Jam Lagi!', {
+          this.notify('⚽ FPL Deadline 1 Jam Lagi!', {
             body: `GW${nextEv.id} deadline dalam 1 jam. Pastikan transfer dan lineup sudah diatur.`,
             icon: 'icons/icon-192.png',
             tag: 'fpl-deadline-1h',
@@ -9202,7 +9368,7 @@ const UI = {
         }
         if (diff <= 900000 && diff > 899000 && !notified15m) {
           notified15m = true;
-          new Notification('⚠ FPL Deadline 15 Menit!', {
+          this.notify('⚠ FPL Deadline 15 Menit!', {
             body: `GW${nextEv.id} deadline dalam 15 menit! Segera finalisasi tim Anda.`,
             icon: 'icons/icon-192.png',
             tag: 'fpl-deadline-15m',
@@ -9875,6 +10041,128 @@ const UI = {
     App.loadLeagueData(Store.currentGW);
   },
 
+  // ── Cari Team ID lewat nama ──
+  // FPL tidak punya API pencarian nama, jadi yang dicari adalah klasemen liga:
+  // liga di league-standings.json, liga pengguna, dan liga yang ID-nya dimasukkan.
+  _ts: { rows: new Map(), done: new Set(), busy: 0, note: '' },
+  TS_PAGES: 10,   // 50 tim per halaman
+
+  teamSearchHtml(target) {
+    return `<div class="tsearch" data-target="${target}">
+      <label>Tidak tahu ID-nya? Cari nama tim atau manajer</label>
+      <input type="search" class="ts-q" placeholder="nama tim, nama manajer, atau link FPL" autocomplete="off"
+        onfocus="UI._tsLoad()" oninput="UI._tsLoad();UI._tsRender()">
+      <div class="ts-res" aria-live="polite"></div>
+      <details><summary>Tidak ketemu? Cari di liga lain</summary>
+        <div class="ts-row">
+          <input type="text" class="ts-lid" placeholder="ID atau link liga" onkeydown="if(event.key==='Enter')UI._tsAddLeague(this)">
+          <button type="button" class="btn btn-sm btn-secondary" onclick="UI._tsAddLeague(this)">Muat liga</button>
+        </div>
+        <div class="ts-note hint" aria-live="polite"></div>
+        <div class="hint">ID liga ada di URL klasemennya: fantasy.premierleague.com/leagues/<b>ID</b>/standings/c</div>
+      </details>
+    </div>`;
+  },
+
+  _tsNorm: v => String(v ?? '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase(),
+
+  _tsAdd(rows, league) {
+    (rows || []).forEach(r => {
+      if (!r?.entry || this._ts.rows.has(r.entry)) return;
+      // new_entries (tim yang belum masuk klasemen) memakai nama depan/belakang terpisah
+      const player = r.player_name || `${r.player_first_name || ''} ${r.player_last_name || ''}`.trim();
+      this._ts.rows.set(r.entry, { id: r.entry, team: r.entry_name, player, league, key: this._tsNorm(r.entry_name + ' ' + player) });
+    });
+  },
+
+  // Muat klasemen satu liga mulai halaman tertentu. Hasil: 'ok' | 'partial' (liga terlalu besar) | 'fail'
+  async _tsLeague(lid, from, pages) {
+    const T = this._ts;
+    if (T.done.has(lid)) return 'ok';
+    T.done.add(lid); T.busy++; this._tsRender();
+    let res = 'ok';
+    try {
+      for (let p = from; ; p++) {
+        if (p >= from + pages) { res = 'partial'; break; }
+        const d = await Fetch.leagueStandings(lid, p);
+        if (!d?.standings) throw new Error('klasemen kosong');
+        this._tsAdd(d.standings.results, d.league?.name);
+        this._tsAdd(d.new_entries?.results, d.league?.name);
+        this._tsRender();
+        if (!d.standings.has_next) break;
+      }
+    } catch (e) {
+      console.log(`[TeamSearch] liga ${lid}: ${e.message}`);
+      T.done.delete(lid); res = 'fail';   // boleh dicoba lagi
+    } finally { T.busy--; this._tsRender(); }
+    return res;
+  },
+
+  // Dipanggil saat kotak pencarian dipakai; tiap liga hanya diambil sekali
+  async _tsLoad() {
+    const T = this._ts;
+    if (T.started) return;
+    T.started = true; T.busy++; this._tsRender();
+    try {
+      const saved = await Fetch.githubJSON('league-standings.json') || {};
+      const jobs = [];
+      Object.entries(saved).forEach(([lid, d]) => {
+        const rows = d?.standings?.results || [];
+        this._tsAdd(rows, d?.league?.name);
+        // Berkas ini hanya memuat halaman 1; liga >50 tim dilanjutkan dari FPL
+        if (rows.length < 50) T.done.add(+lid); else jobs.push(() => this._tsLeague(+lid, 2, 4));
+      });
+      CFG.leagues.filter(l => !saved[l.id]).forEach(l => jobs.push(() => this._tsLeague(+l.id, 1, 2)));
+      this._tsRender();
+      for (const j of jobs) await j();
+    } finally { T.busy--; this._tsRender(); }
+  },
+
+  async _tsAddLeague(el) {
+    const T = this._ts, v = el.closest('.tsearch').querySelector('.ts-lid').value.trim();
+    const lid = +(v.match(/leagues\/(\d+)/)?.[1] || (/^\d+$/.test(v) ? v : 0));
+    const say = t => { T.note = t; this._tsRender(); };
+    if (!lid) return say('Masukkan ID liga berupa angka, atau link klasemennya.');
+    say('Memuat klasemen liga…');
+    T.done.delete(lid);   // liga yang tadi hanya dimuat sebagian diambil lebih dalam
+    const r = await this._tsLeague(lid, 1, this.TS_PAGES);
+    say(r === 'fail' ? 'Liga tidak ditemukan atau FPL sedang tidak terjangkau.'
+      : r === 'partial' ? `Liga ini besar, jadi hanya ${this.TS_PAGES * 50} tim teratas yang dimuat.`
+      : 'Liga dimuat. Ketik nama di kotak pencarian.');
+  },
+
+  _tsRender() {
+    const T = this._ts, esc = H.esc;
+    document.querySelectorAll('.tsearch').forEach(box => {
+      const raw = box.querySelector('.ts-q').value.trim(), out = box.querySelector('.ts-res');
+      box.querySelector('.ts-note').textContent = T.note;
+      const item = (id, team, sub) => `<button type="button" class="ts-item" onclick="UI._tsPick(this,${+id})"><span><b>${esc(team)}</b><small>${esc(sub)}</small></span><span class="mono dim">${+id}</span></button>`;
+      const id = +(raw.match(/entry\/(\d+)/)?.[1] || (/^\d+$/.test(raw) ? raw : 0));
+      let html = id ? item(id, 'Pakai Team ID ini', 'Nama tim dicek setelah dipilih') : '';
+      const words = this._tsNorm(raw).split(/\s+/).filter(Boolean);
+      if (raw.length >= 2 && !/entry\//.test(raw)) {
+        const hit = [...T.rows.values()].filter(r => words.every(w => r.key.includes(w)))
+          .sort((a, b) => b.key.startsWith(words[0]) - a.key.startsWith(words[0]) || a.team.localeCompare(b.team));
+        html += hit.slice(0, 8).map(r => item(r.id, r.team, `${r.player} · ${r.league || ''}`)).join('');
+        if (hit.length > 8) html += `<div class="hint">${hit.length - 8} hasil lain. Ketik lebih lengkap untuk mempersempit.</div>`;
+        if (!hit.length && !id && !T.busy) html += `<div class="hint">Tidak ada di ${T.rows.size} tim yang dimuat. Coba cari di liga lain di bawah.</div>`;
+        if (T.busy) html += '<div class="lookup-pending">Memuat daftar tim…</div>';
+      }
+      out.innerHTML = html;
+    });
+  },
+
+  // Isi kolom Team ID lalu jalankan pengecekan yang sama seperti bila diketik
+  _tsPick(btn, id) {
+    const box = btn.closest('.tsearch'), inp = document.getElementById(box.dataset.target);
+    box.querySelector('.ts-q').value = '';
+    this._tsRender();
+    if (!inp) return;
+    inp.value = id;
+    inp.dispatchEvent(new Event('input'));
+    inp.focus();
+  },
+
   // ── Team ID auto-lookup ──
   _lookupTimer: null,
   lookupTeamId(val) {
@@ -9892,7 +10180,7 @@ const UI = {
           Store.myManagerInfo = info;
           const name = info.name;
           const player = `${info.player_first_name||''} ${info.player_last_name||''}`.trim();
-          if (el) el.innerHTML = `<div class="lookup-ok">✓ Tim: <b>${name}</b> — Manajer: ${player}</div>`;
+          if (el) el.innerHTML = `<div class="lookup-ok">✓ Tim: <b>${H.esc(name)}</b> — Manajer: ${H.esc(player)}</div>`;
           // Auto-set team name in config
           CFG.myTeamName = name;
         } else if (!info) {
@@ -10154,6 +10442,7 @@ const App = {
 
     // ── Step 4: League data (background, concurrency=5) ──
     this.loadLeagueData(gw);
+    UI.startFinalWatch();
 
     // ── Step 5: My Squad (background) ──
     if (CFG.myTeamId) this.loadMySquad(gw);
@@ -10173,9 +10462,21 @@ const App = {
     console.log(`[FPL] Load ${elapsed}ms | hits:${Store.cacheHits} miss:${Store.cacheMisses}`);
   },
 
-  async loadLeagueData(gw) {
+  loadLeagueData(gw) { return this._leagueP = this._loadLeague(gw); },
+
+  // Muat ulang dari nol setelah GW final (Store._freshGW membuat JSON GitHub dilewati)
+  async reloadLeague(gw) {
+    try { await this._leagueP; } catch {}
+    Object.assign(Store, { leagueManagers: [], managerHistory: {}, leaguePicks: {}, managerTransfers: {}, leagueMatrix: null, overallRankMatrix: null });
+    await this.loadLeagueData(gw);
+  },
+
+  async _loadLeague(gw) {
     const lid = CFG.leagues[CFG.selectedLeagueIdx]?.id;
     if (!lid) return;
+    const fresh = Store._freshGW === gw;
+    const switched = () => CFG.leagues[CFG.selectedLeagueIdx]?.id !== lid;   // pemuatan liga lama tidak boleh menimpa yang baru
+    UI._pendingShareFiles = null;   // gambar dari data sebelumnya
 
     // Show loading
     if (Nav.current === 'league') {
@@ -10199,13 +10500,16 @@ const App = {
       const hit = ghStd?.[lid] || ghStd?.[String(lid)];
       if (hit?.standings?.results?.length) {
         ls = hit;
+        if (fresh) Store._freshGW = null;   // klasemen ini belum tentu final
         console.log(`[League] ✓ Standings dari GitHub (fallback): ${hit.standings.results.length} manajer`);
       } else {
         console.warn(`[League] ✗ Standings gagal: proxy tak terjangkau dan liga ${lid} tidak ada di league-standings.json`);
       }
     }
 
+    if (switched()) return;
     if (!ls) {
+      if (fresh) Store._freshGW = null;
       if (Nav.current === 'league') Nav.goTab('league');
       return;
     }
@@ -10230,7 +10534,7 @@ const App = {
     let histOK = 0;
 
     // ── GitHub Picks ──
-    const ghPicks = await Fetch.githubJSON('league-picks.json');
+    const ghPicks = fresh ? null : await Fetch.githubJSON('league-picks.json');
     if (ghPicks && typeof ghPicks === 'object' && !Array.isArray(ghPicks)) {
       const keys = Object.keys(ghPicks);
       const firstKey = keys[0];
@@ -10255,7 +10559,7 @@ const App = {
     }
 
     // ── GitHub History ──
-    const ghHist = await Fetch.githubJSON('history.json');
+    const ghHist = fresh ? null : await Fetch.githubJSON('history.json');
     if (ghHist && Array.isArray(ghHist) && ghHist.length > 0) {
       const entryIds = new Set(managers.map(m => m.entryId));
       ghHist.forEach(row => {
@@ -10310,7 +10614,7 @@ const App = {
       const missingPicks = managers.filter(m => !Store.leaguePicks[m.entryId] && !Store.leaguePicks[String(m.entryId)]);
       const pTasks = missingPicks.map(m => async () => {
         try {
-          const p = await Fetch.managerPicks(m.entryId, gw);
+          const p = await Fetch.fpl(`entry/${m.entryId}/event/${gw}/picks/`, fresh);
           if (p?.picks) { Store.leaguePicks[m.entryId] = p; Store.leaguePicks[String(m.entryId)] = p; }
         } catch {}
       });
@@ -10338,10 +10642,12 @@ const App = {
       }
       histOK = Object.keys(Store.managerHistory).length;
       console.log(`[League] After proxy: History ${histOK}, Picks ${Object.keys(Store.leaguePicks).length}`);
+      if (fresh && !histOK && !switched()) { Store._freshGW = null; return this._loadLeague(gw); }   // FPL tak terjangkau: kembali ke data GitHub
     } else {
       console.log(`[League] GitHub had all data — skipping proxy`);
     }
 
+    if (switched()) return;
     // Build matrices immediately after history (don't wait for transfers)
     if (histOK > 0) {
       Store.leagueMatrix      = Process.buildLeagueRankMatrix(managers, Store.managerHistory);
@@ -10360,6 +10666,7 @@ const App = {
 
     // ── Phase 2: Transfers + Info (try GitHub first) ──
     const ghTransfers = await Fetch.githubJSON('transfers.json');
+    if (switched()) return;
     if (Array.isArray(ghTransfers) && ghTransfers.length > 0) {
       // Group by entry_id
       ghTransfers.forEach(t => {
@@ -10386,6 +10693,7 @@ const App = {
       console.log(`[League] Transfers+Info batch: ${bgTasks.length} task, concurrency ${bo2.concurrency} (via ${Fetch._lastWorkingProxy||'?'})`);
       await Fetch.batch(bgTasks, bo2.concurrency, bo2.delayMs);
     }
+    if (switched()) return;
     Store.transferMatrix = Process.buildTransferMatrix(managers, Store.managerTransfers);
     console.log(`[League] Transfers+Info done in ${((Date.now()-t0)/1000).toFixed(1)}s. Transfer matrix: ${Store.transferMatrix?.rows?.length||0} GWs`);
 

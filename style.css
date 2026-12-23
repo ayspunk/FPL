@@ -2059,7 +2059,7 @@ body.capture-desktop #app-header { display: none !important; }
   border: 1px solid var(--border2);
   border-radius: 16px;
   padding: 32px 28px 24px;
-  width: 100%; max-width: 480px;
+  width: 100%; max-width: 480px; max-height: 100%; overflow-y: auto;
   box-shadow: 0 24px 60px rgba(0,0,0,.5);
   transform: translateY(20px); transition: transform .25s ease;
 }
@@ -2492,3 +2492,29 @@ body.pm-lock { overflow: hidden; }
 .pl-in { color: var(--green); font-weight: 600; }
 .pl-foot, .pl-card details { font-size: 12px; margin-top: 6px; }
 .pl-card summary { cursor: pointer; color: var(--blue); }
+
+/* ── Cari Team ID lewat nama ── */
+.tsearch { margin-top: 14px; text-align: left; }
+.tsearch label { display: block; font-size: 12px; color: var(--text2); margin-bottom: 5px; }
+.tsearch input { width: 100%; box-sizing: border-box; background: var(--bg3); color: var(--text); border: 1px solid var(--border2); border-radius: 4px; padding: 8px 10px; font: inherit; font-size: 14px; }
+.ts-res { margin-top: 6px; max-height: 260px; overflow-y: auto; }
+.ts-item { display: flex; justify-content: space-between; align-items: center; gap: 10px; width: 100%; text-align: left; background: var(--bg2); color: var(--text); border: 1px solid var(--border2); border-radius: 4px; padding: 7px 10px; margin-bottom: 4px; cursor: pointer; font: inherit; font-size: 13px; }
+.ts-item:hover, .ts-item:focus-visible { border-color: var(--green); }
+.ts-item small { display: block; color: var(--text3); font-size: 11px; overflow-wrap: anywhere; }
+.tsearch details { margin-top: 6px; font-size: 12px; }
+.tsearch summary { cursor: pointer; color: var(--blue); }
+.ts-row { display: flex; gap: 6px; margin-top: 6px; }
+.ts-row .btn { white-space: nowrap; }
+
+/* ── Undangan liga + banner GW final ── */
+.invite-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-bottom: 14px; font-size: 13px; }
+.invite-row label { color: var(--text2); font-weight: 600; }
+.invite-row input { flex: 1 1 200px; max-width: 340px; min-width: 0; box-sizing: border-box; background: var(--bg3); color: var(--text); border: 1px solid var(--border2); border-radius: 4px; padding: 7px 10px; font: inherit; font-size: 14px; }
+.invite-row .hint { flex-basis: 100%; margin-top: 0; color: var(--text2); }
+.invite-row a { color: var(--blue); }
+.final-banner { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 998; width: min(460px, calc(100vw - 24px)); box-sizing: border-box; display: flex; align-items: center; gap: 10px; padding: 10px 12px; background: var(--bg2); color: var(--text); border: 1px solid var(--green); border-radius: 8px; box-shadow: 0 8px 28px rgba(0,0,0,.45); }
+body:has(#pwa-banner) .final-banner { bottom: 84px; }
+.final-banner > div { flex: 1; min-width: 0; font-size: 14px; }
+.final-banner small { display: block; color: var(--text2); font-size: 12px; }
+.final-banner .btn { white-space: nowrap; }
+.final-x { background: none; border: 0; color: var(--text2); font-size: 16px; padding: 6px; cursor: pointer; }

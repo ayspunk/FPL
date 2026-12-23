@@ -143,3 +143,15 @@ self.addEventListener('fetch', e => {
     fetch(e.request).catch(() => caches.match(e.request))
   );
 });
+
+// Klik notifikasi: fokus ke aplikasi yang sudah terbuka, atau buka baru
+self.addEventListener('notificationclick', e => {
+  e.notification.close();
+  e.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window' });
+    const win = wins.find(c => c.url.startsWith(self.registration.scope));
+    if (!win) return self.clients.openWindow(self.registration.scope);
+    win.postMessage({ tag: e.notification.tag });
+    return win.focus();
+  })());
+});
